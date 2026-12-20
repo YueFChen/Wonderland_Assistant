@@ -1,6 +1,6 @@
 # Core 发布
 
-Core 当前正式版为 0.2.1，已通过 Cloudflare 稳定渠道发布。GitHub Release 同步同版本的原始 NSIS／MSI 和 Tauri 签名，不重新构建已上线版本。维护插件独立发行，Core 不再以插件接入登记作为发布前置条件。
+Core 0.2.2 通过 Cloudflare 稳定渠道发布。GitHub Release 同步同版本的原始 NSIS／MSI 和 Tauri 签名，不重新构建已上线版本。维护插件独立发行，Core 不再以插件接入登记作为发布前置条件。
 
 ## 渠道与版本
 
@@ -14,8 +14,8 @@ CF 新稳定版必须高于线上版本；GitHub 同步使用 CF 当前稳定版
 
 1. 审阅当前分支、远端差异和未提交工作。插件与大部分 docs/ 有独立 Git 历史；只提交本次 Core 源码、锁文件和文档。账号、私钥、OAuth、安装包和恢复备份保留在忽略目录。
 2. 按 [CI](.github/workflows/ci.yml) 完成冻结依赖安装、前端检查、Rust fmt／clippy／test、生成绑定、真实插件夹具、NSIS／MSI 安装后 CLI 检查及供应链检查。推送准确源码并等待对应提交的完整 CI。
-3. 仅在构建进程设置 `TAURI_SIGNING_PRIVATE_KEY` 为原密钥文件路径，按需提供 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，运行 `pnpm --filter @wonderland/desktop exec tauri build --ci --config src-tauri/tauri.release.conf.json`。结束后清除环境变量；不替换内置公钥或把私钥放进仓库。
-4. 从完整 `target/release/bundle` 准备独立交付目录，生成 CF 索引、验证原签名并记录 SHA-256；使用本机 Wrangler OAuth 或专用 R2 Token 上传。命令、资源与恢复步骤见 [Core 更新服务运维](packages/core-updates/README.md)。
+3. 在 `main` 手动运行 [Sign Core](.github/workflows/sign-core.yml)，输入与源码匹配的 `vX.Y.Z`。该流程只在构建步骤使用仓库原签名密钥，按内置公钥验证 NSIS 和 MSI，输出 `signed-core-<提交 SHA>`。下载时需确认签名任务和通过 CI 的源码提交一致。该流程不上传 CF、不创建标签或 Release。使用本地原密钥时，仅在构建进程设置 `TAURI_SIGNING_PRIVATE_KEY` 为原密钥文件路径，按需提供 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，运行 `pnpm --filter @wonderland/desktop exec tauri build --ci --config src-tauri/tauri.release.conf.json`。
+4. 使用上述已验签的成品目录，或从本地完整 `target/release/bundle` 准备独立交付目录。复核 CF 索引、原签名与 SHA-256 后，使用本机 Wrangler OAuth 或专用 R2 Token 上传。命令、资源与恢复步骤见 [Core 更新服务运维](packages/core-updates/README.md)。
 5. 发布器逐包通过 HTTPS 回读校验摘要，最后提交稳定索引并回读。记录原始构建提交、准确 CI、安装器与签名摘要，保留原始成品供 GitHub 同步。
 6. 在隔离旧安装中验证下载、签名失败、升级、失败恢复和匹配的 `wla`。升级前排空活跃任务、文件交互和待领取下载，备份用户数据；实际核对账号、代理、插件密钥、固定公钥、背景和业务数据保留情况。
 
@@ -33,7 +33,7 @@ Tauri 2 使用原始签名 NSIS／MSI，不启用旧 updater ZIP 提取。签名
 本地可在 Core 根目录预先准备相同成品，输出目录必须尚不存在：
 
 ```powershell
-pnpm --filter @wonderland/core-updates run prepare:github '<新交付目录的绝对路径>' YueFChen/Wonderland_Assistant v0.2.1
+pnpm --filter @wonderland/core-updates run prepare:github '<新交付目录的绝对路径>' YueFChen/Wonderland_Assistant v0.2.2
 ```
 
 同步既有成品不使用签名私钥或 Cloudflare 写入凭据。仍使用旧 GitHub 更新入口的 0.1.x 和早期 0.2.0 安装可通过 GitHub Release 首次迁移；安装后继续从 CF 检查与下载更新。
