@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
+use time::OffsetDateTime;
 use wonderland_kernel::AppContext;
 use wonderland_kernel::logging::{error, info, trace, warn};
 use wonderland_plugin_protocol::{
@@ -3640,7 +3640,7 @@ fn backup_control_config(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let backup = path.with_file_name(format!(
         "{}.pre-v4-{}.bak",
         path.file_name().unwrap_or_default().to_string_lossy(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -4061,7 +4061,7 @@ fn failure(code: &str, message: &str) -> PluginFailure {
     PluginFailure {
         code: code.to_owned(),
         message: message.to_owned(),
-        occurred_at: Utc::now().to_rfc3339(),
+        occurred_at: crate::plugin_distribution::now_rfc3339(),
     }
 }
 

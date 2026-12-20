@@ -143,7 +143,7 @@ impl LifecycleStore {
         if let Some(bytes) = &state.corrupt_bytes {
             let backup = self.root.join(format!(
                 "plugin-lifecycle.corrupt-{}-{}.json",
-                Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+                OffsetDateTime::now_utc().unix_timestamp_nanos(),
                 NEXT_PLUGIN_INSTALL_ID.fetch_add(1, Ordering::Relaxed)
             ));
             let mut file = OpenOptions::new()
@@ -164,7 +164,7 @@ impl LifecycleStore {
         let temporary = self.root.join(format!(
             ".plugin-lifecycle-{}-{}-{}.tmp",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos(),
             NEXT_PLUGIN_INSTALL_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let write = (|| {

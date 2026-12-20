@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::task::JoinSet;
 use wonderland_kernel::logging::Secret;
 use wonderland_net::{DistributionClient, DistributionHttpError, DistributionSource};
@@ -957,8 +957,7 @@ impl PluginDistributionService {
             return Err(failure("INVALID_CATALOG"));
         }
         if let Some(expires) = &access.expires_at
-            && chrono::DateTime::parse_from_rfc3339(expires)
-                .is_ok_and(|expires| expires <= Utc::now())
+            && expired_at(expires, OffsetDateTime::now_utc())
         {
             *context = self.invalidate_and_renew(context, "ACCESS_CODE_EXPIRED", None, true)?;
             return Ok(());
@@ -974,7 +973,7 @@ impl PluginDistributionService {
             } else if state.encrypted_code.is_none() {
                 state.credential_state = "none".into();
             }
-            state.last_checked_at = Some(Utc::now().to_rfc3339());
+            state.last_checked_at = Some(now_rfc3339());
             if !self.persist_access_state(&state) {
                 state.warning = Some("访问状态无法保存；本次同步结果仅在当前进程内有效。".into());
             }
@@ -1071,7 +1070,7 @@ impl PluginDistributionService {
                 _ => "invalid",
             }
             .into();
-            state.last_checked_at = Some(Utc::now().to_rfc3339());
+            state.last_checked_at = Some(now_rfc3339());
             state.restricted_cache = None;
             let saved = self.persist_access_state(&state);
             let removed = self.write_restricted_cache(&state);
@@ -1125,9 +1124,10 @@ impl PluginDistributionService {
 
     fn expire_known_code(&self, state: &mut RuntimeState) {
         if state.credential_state == "valid"
-            && state.expires_at.as_deref().is_some_and(|at| {
-                chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at <= Utc::now())
-            })
+            && state
+                .expires_at
+                .as_deref()
+                .is_some_and(|at| expired_at(at, OffsetDateTime::now_utc()))
         {
             state.credential_state = "expired".into();
             state.generation = state.generation.wrapping_add(1);
@@ -1162,7 +1162,7 @@ impl PluginDistributionService {
                 Some(failure("CATALOG_CHANGED")),
             ));
         }
-        let fetched_at = Utc::now().to_rfc3339();
+        let fetched_at = now_rfc3339();
         // Partial refreshes must never replace the full offline directory.
         if ids.is_none() {
             let public = CacheFile {
@@ -1880,8 +1880,18 @@ fn validate_code(code: &str) -> Result<(), PluginError> {
         Ok(())
     }
 }
+pub(crate) fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("current UTC timestamp fits RFC 3339")
+}
+
+fn expired_at(value: &str, now: OffsetDateTime) -> bool {
+    OffsetDateTime::parse(value, &Rfc3339).is_ok_and(|expires| expires <= now)
+}
+
 fn valid_timestamp(value: &str) -> bool {
-    value.len() <= 64 && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+    value.len() <= 64 && OffsetDateTime::parse(value, &Rfc3339).is_ok()
 }
 fn lower_hex(value: &str, length: usize) -> bool {
     value.len() == length
@@ -2016,6 +2026,15 @@ mod tests {
 
     const CODE: &str = "test-distribution-code-only";
     const PACKAGE: &[u8] = b"test package, not a real plugin archive";
+
+    #[test]
+    fn expiry_compares_instants_at_nanosecond_precision() {
+        let now = OffsetDateTime::parse("2026-01-01T00:00:00.123456789Z", &Rfc3339).unwrap();
+        assert!(expired_at("2026-01-01T08:00:00.123456789+08:00", now));
+        assert!(!expired_at("2026-01-01T00:00:00.123456790+00:00", now));
+        assert!(valid_timestamp(&now_rfc3339()));
+        assert!(!valid_timestamp("2026-01-01T00:00:00"));
+    }
 
     struct TestDirectory(PathBuf);
     impl TestDirectory {

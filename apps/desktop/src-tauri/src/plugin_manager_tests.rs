@@ -139,7 +139,7 @@ fn old_preferences_preserve_identity_and_back_up_original_bytes() {
     let root = std::env::temp_dir().join(format!(
         "wla-config-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
     let original = br#"{"schemaVersion":3,"enabledPlugins":{"editor":true},"grantedCapabilities":{"editor":["files.pick"]},"activeVersions":{"editor":"1.0.0"}}"#;
@@ -165,7 +165,7 @@ fn invalid_config_is_not_replaced_or_moved() {
     let root = std::env::temp_dir().join(format!(
         "wla-invalid-config-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
     let original = b"{broken";
@@ -180,7 +180,7 @@ fn plugin_data_remains_by_default_and_is_deleted_only_when_requested() {
     let data_directory = std::env::temp_dir().join(format!(
         "wonderland-plugin-data-removal-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     fs::create_dir_all(&data_directory).unwrap();
     let data_file = data_directory.join("user-state.json");

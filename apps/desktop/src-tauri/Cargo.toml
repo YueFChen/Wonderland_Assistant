@@ -29,7 +29,7 @@ if-addrs = "0.15"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 dirs = "6"
 hex = "0.4"
 regex.workspace = true
@@ -48,7 +48,7 @@ wonderland-net = { path = "../../../crates/net" }
 wonderland-secret = { path = "../../../crates/secret" }
 wonderland-plugin-protocol = { path = "../../../crates/plugin-protocol" }
 wonderland-plugin-signing = { path = "../../../crates/plugin-signing" }
-zip = { version = "9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # Core publishes signed raw NSIS/MSI installers; legacy updater ZIP extraction is unused.
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
 tauri-plugin-process = "2"

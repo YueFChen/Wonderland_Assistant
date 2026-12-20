@@ -11,7 +11,7 @@ fn scratch() -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "wla-lifecycle-{}-{}",
         std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap()
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
     root

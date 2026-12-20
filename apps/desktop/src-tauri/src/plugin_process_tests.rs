@@ -213,7 +213,7 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!(
             "wla-direct-process-{}-{}-{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos(),
             NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed),
         ));
         fs::create_dir_all(&root).unwrap();
