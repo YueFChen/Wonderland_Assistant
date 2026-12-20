@@ -30,6 +30,7 @@ use crate::host_services::RuntimeServices;
 use crate::plugin_distribution::{
     CatalogInstallMode, CatalogInstallRequest, DistributionConfigureRequest,
     DistributionSettingsView, PluginCatalogEntry, PluginCatalogSnapshot, PluginDistributionService,
+    PublisherChangeApproval,
 };
 use crate::{plugin_package, plugin_runtime::PluginProcess};
 
@@ -1255,6 +1256,7 @@ impl PluginManager {
         source: PathBuf,
         entry: &PluginCatalogEntry,
         approved_source_change: bool,
+        approval: Option<&PublisherChangeApproval>,
         mode: CatalogInstallMode,
     ) -> Result<Vec<PluginRuntimeState>, PluginError> {
         let _management = self.inner.management.try_lock().map_err(|_| {
@@ -1340,7 +1342,10 @@ impl PluginManager {
             source,
             true,
             Some(&manifest),
-            Some(entry.signing_public_key.as_str()),
+            Some(PublisherReview {
+                key: &entry.signing_public_key,
+                approval,
+            }),
             PluginInstallSource {
                 kind: "catalog".to_owned(),
                 origin: entry.source_url.clone(),
@@ -1403,7 +1408,10 @@ impl PluginManager {
             source,
             overwrite,
             reviewed_manifest,
-            expected_signing_key,
+            expected_signing_key.map(|key| PublisherReview {
+                key,
+                approval: None,
+            }),
             install_source,
             approved_source_change,
         )
@@ -1414,7 +1422,7 @@ impl PluginManager {
         source: PathBuf,
         overwrite: bool,
         reviewed_manifest: Option<&PluginManifest>,
-        expected_signing_key: Option<&str>,
+        publisher: Option<PublisherReview<'_>>,
         install_source: PluginInstallSource,
         approved_source_change: bool,
     ) -> Result<Vec<PluginRuntimeState>, PluginError> {
@@ -1468,6 +1476,7 @@ impl PluginManager {
         }
         let replacing_same_version = overwrite
             && plugin_package::install_path(&self.inner.installed_root, &source_manifest).exists();
+        let expected_signing_key = publisher.as_ref().map(|review| review.key);
         let incoming_key = plugin_package::signature_for_install_source(&source)
             .map_err(|message| package_signature_error(&message))?;
         if let Some(expected) = expected_signing_key
@@ -1499,15 +1508,8 @@ impl PluginManager {
                 ));
             }
             let preferences = &state.preferences;
-            if let Some(expected) = expected_signing_key
-                && publisher_key(preferences, &source_manifest.id)?
-                    .as_deref()
-                    .is_some_and(|key| key != expected)
-            {
-                return Err(plugin_error(
-                    "PUBLISHER_IDENTITY_CONFLICT",
-                    "The catalog publisher differs from this plugin's recorded identity. The existing installation was retained.",
-                ));
+            if let Some(review) = &publisher {
+                review.check(preferences, &source_manifest.id)?;
             }
             (
                 preferences
@@ -1658,16 +1660,8 @@ impl PluginManager {
                 .lock()
                 .map_err(|_| plugin_error("INTERNAL", "Plugin state is unavailable."))?;
             let mut next = state.preferences.clone();
-            if let Some(expected) = expected_signing_key {
-                if publisher_key(&next, &plugin_id)?
-                    .as_deref()
-                    .is_some_and(|key| key != expected)
-                {
-                    return Err(plugin_error(
-                        "PUBLISHER_IDENTITY_CONFLICT",
-                        "Publisher identity changed during installation.",
-                    ));
-                }
+            if let Some(review) = &publisher {
+                review.check(&next, &plugin_id)?;
                 next.publisher_identities
                     .as_object_mut()
                     .ok_or_else(|| {
@@ -1676,7 +1670,7 @@ impl PluginManager {
                             "Original publisher records need repair.",
                         )
                     })?
-                    .insert(plugin_id.clone(), json!(expected));
+                    .insert(plugin_id.clone(), json!(review.key));
             }
             next.active_versions
                 .insert(plugin_id.clone(), version.clone());
@@ -1750,7 +1744,8 @@ impl PluginManager {
         }
         if should_start
             && let Err(error) = self.inner.start_one(&plugin_id)
-            && let Some(previous_version) = previous_version.clone()
+            // An uninstalled plugin may still have data and a remembered publisher.
+            && (previous_version.is_some() || publisher.as_ref().is_some_and(|review| review.approval.is_some()))
         {
             let rollback = (|| {
                 package_commit
@@ -1758,7 +1753,7 @@ impl PluginManager {
                     .map_err(|message| plugin_error("INSTALL_RECOVERY_REQUIRED", &message))?;
                 self.restore_install_preferences(
                     &plugin_id,
-                    Some(previous_version),
+                    previous_version.clone(),
                     previous_source.clone(),
                     previous_identity.clone(),
                     previous_enabled,
@@ -2577,16 +2572,39 @@ impl PluginManager {
         self.inner.runtime.block_on(future)
     }
 
-    pub(crate) async fn catalog_snapshot(&self) -> Result<PluginCatalogSnapshot, PluginError> {
+    pub(crate) async fn catalog_snapshot(
+        &self,
+        installed_only: bool,
+    ) -> Result<PluginCatalogSnapshot, PluginError> {
         let _work = self.admit_work()?;
         let before = self.inner.distribution.visibility_key();
-        let result = self.inner.distribution.catalog(&self.snapshots()).await;
+        let snapshots = self.snapshots();
+        let result = if installed_only {
+            self.inner.distribution.catalog_installed(&snapshots).await
+        } else {
+            self.inner.distribution.catalog(&snapshots).await
+        };
         // CLI reads can discover revocation or reduced scope while the desktop
         // already shows a catalog. Notify only semantic changes, never read times.
         if before != self.inner.distribution.visibility_key() {
             self.distribution_changed();
         }
-        result
+        let mut snapshot = result?;
+        let state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| plugin_error("INTERNAL", "Plugin state is unavailable."))?;
+        for item in &mut snapshot.plugins {
+            match publisher_key(&state.preferences, &item.registration.id) {
+                Ok(key) => item.recorded_publisher_key = key,
+                Err(error) => {
+                    item.installable = false;
+                    item.error.get_or_insert(error);
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub(crate) async fn install_catalog_request(
@@ -2729,6 +2747,7 @@ impl PluginManager {
                     source.clone(),
                     &prepared.entry,
                     approved_source_change,
+                    request.approved_publisher_change.as_ref(),
                     mode,
                 )
             })();
@@ -3441,9 +3460,12 @@ pub fn plugins_distribution_configure(
 pub async fn plugins_catalog_list(
     window: WebviewWindow,
     manager: State<'_, PluginManager>,
+    installed_only: Option<bool>,
 ) -> Result<PluginCatalogSnapshot, PluginError> {
     ensure_main(&window)?;
-    manager.catalog_snapshot().await
+    manager
+        .catalog_snapshot(installed_only.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -3643,8 +3665,37 @@ fn persist_preferences(app_data_dir: &Path, preferences: &Preferences) -> Result
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("Cannot write temporary plugin config: {error}"))?;
     drop(file);
-    atomic_replace(&temporary, &app_data_dir.join(MANAGER_CONFIG_FILE))
-        .map_err(|error| format!("Cannot replace plugin config: {error}"))
+    let destination = app_data_dir.join(MANAGER_CONFIG_FILE);
+    #[cfg(windows)]
+    let result = retry_preferences_replace(|| atomic_replace(&temporary, &destination));
+    #[cfg(not(windows))]
+    let result = atomic_replace(&temporary, &destination);
+    result.map_err(|error| format!("Cannot replace plugin config: {error}"))
+}
+
+#[cfg(windows)]
+fn retry_preferences_replace(
+    mut replace: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    // A short-lived open handle can deny replacement. Keep the synced temp
+    // file intact and cap the additional wait under the manager lock at 150 ms.
+    for delay in [10, 20, 40, 80] {
+        match replace() {
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(delay))
+            }
+            result => return result,
+        }
+    }
+    replace()
 }
 
 #[cfg(windows)]
@@ -4173,6 +4224,32 @@ fn plugin_package_removal_error(path: &Path, error: std::io::Error) -> PluginErr
         );
     }
     plugin_error("INTERNAL", &message)
+}
+
+struct PublisherReview<'a> {
+    key: &'a str,
+    approval: Option<&'a PublisherChangeApproval>,
+}
+
+impl PublisherReview<'_> {
+    fn check(&self, preferences: &Preferences, id: &str) -> Result<(), PluginError> {
+        let recorded = publisher_key(preferences, id)?;
+        match (recorded.as_deref(), self.approval) {
+            (None, None) => Ok(()),
+            (Some(old), None) if old == self.key => Ok(()),
+            (Some(old), Some(pair))
+                if old != self.key
+                    && old == pair.previous_public_key
+                    && self.key == pair.new_public_key =>
+            {
+                Ok(())
+            }
+            _ => Err(plugin_error(
+                "PUBLISHER_IDENTITY_CONFLICT",
+                "Review the recorded and catalog publisher keys before approving a change. The existing installation was retained.",
+            )),
+        }
+    }
 }
 
 fn empty_publisher_identities() -> Value {

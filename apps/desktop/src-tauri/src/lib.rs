@@ -295,8 +295,8 @@ fn cli_help_text() -> String {
            plugins distribution status\n\
            plugins distribution source <https-origin> --yes | clear-source --yes\n\
            plugins distribution set-code --stdin --yes | clear-code --yes\n\
-           plugins install-online <plugin-id> --yes [--approve-source-change] [--repair|--rollback]\n\
-           plugins update <plugin-id> --yes [--approve-source-change]\n\
+           plugins install-online <plugin-id> --yes [--approve-source-change] [--approve-publisher-change <old-key> <new-key>] [--repair|--rollback]\n\
+           plugins update <plugin-id> --yes [--approve-source-change] [--approve-publisher-change <old-key> <new-key>]\n\
            plugins call <plugin-id> <method> --input-json <json> --yes [--timeout-ms <ms>]\n\
            plugins ui-check <plugin-id> [ui-relative-path]\n\
            plugins install <path> --yes [--overwrite] [--approve-source-change]\n\

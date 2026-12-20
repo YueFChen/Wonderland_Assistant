@@ -33,7 +33,7 @@ interface CoreUpdateContextValue {
 const CoreUpdateContext = createContext<CoreUpdateContextValue | null>(null)
 
 export function CoreUpdateProvider({ children }: { children: ReactNode }) {
-  const { notify, publishHomeNotification, clearHomeNotifications, dismissHomeNotification } = useNotifications()
+  const { notify, syncHomeNotice, dismissHomeNotification } = useNotifications()
   const [version, setVersion] = useState('')
   const [update, setUpdate] = useState<CoreUpdateAvailable | null>(null)
   const [checking, setChecking] = useState(false)
@@ -45,7 +45,6 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
   const [hasUpdate, setHasUpdate] = useState(false)
   const startupCheckStarted = useRef(false)
   const gate = useRef(createUpdateCheckGate())
-  const announcedVersions = useRef(new Set<string>())
   const generation = useRef(0)
 
   const checkForUpdate = useCallback(async (showPrompt = false, minIntervalMs = 0) => {
@@ -59,7 +58,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       setPromptFailure('')
       if (!next) {
         setHasUpdate(false)
-        clearHomeNotifications(HOME_NOTICE_PREFIX)
+        syncHomeNotice(HOME_NOTICE_PREFIX)
         setPromptOpen(false)
         setMessage(t('settings.update.current'))
         return null
@@ -68,7 +67,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       const noticeId = `${HOME_NOTICE_PREFIX}${next.version}`
       if (readIgnoredVersions().includes(next.version)) {
         setHasUpdate(false)
-        clearHomeNotifications(HOME_NOTICE_PREFIX)
+        syncHomeNotice(HOME_NOTICE_PREFIX)
         setPromptOpen(false)
         setMessage(t('settings.update.ignored', { version: next.version }))
         return next
@@ -76,17 +75,12 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
 
       setHasUpdate(true)
       setMessage(t('settings.update.available', { version: next.version }))
-      // Closing a notice is respected for the rest of this application session.
-      if (!announcedVersions.current.has(next.version)) {
-        announcedVersions.current.add(next.version)
-        clearHomeNotifications(HOME_NOTICE_PREFIX)
-        publishHomeNotification({
-          id: noticeId,
-          title: t('settings.update.available', { version: next.version }),
-          message: releaseNotesPreview(next.body) || t('home.updateNotice', { version: next.version }),
-          href: '/workspace/settings',
-        })
-      }
+      syncHomeNotice(HOME_NOTICE_PREFIX, {
+        id: noticeId,
+        title: t('settings.update.available', { version: next.version }),
+        message: releaseNotesPreview(next.body) || t('home.updateNotice', { version: next.version }),
+        href: '/workspace/settings',
+      })
       if (showPrompt) setPromptOpen(true)
       return next
     } catch (cause) {
@@ -100,7 +94,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       setChecking(false)
       gate.current.endCheck()
     }
-  }, [clearHomeNotifications, notify, publishHomeNotification])
+  }, [syncHomeNotice, notify])
 
   const installUpdate = useCallback(async () => {
     if (!update || !gate.current.beginInstall()) return
@@ -169,7 +163,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       setUpdate(null)
       setHasUpdate(false)
       setPromptOpen(false)
-      clearHomeNotifications(HOME_NOTICE_PREFIX)
+      syncHomeNotice(HOME_NOTICE_PREFIX)
       const notice = t('settings.update.proxyChanged')
       setMessage(notice)
       notify(notice, { tone: 'info' })
@@ -184,7 +178,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       stopProgress?.()
       stopInvalidated?.()
     }
-  }, [checkForUpdate, clearHomeNotifications, notify])
+  }, [checkForUpdate, syncHomeNotice, notify])
 
   useEffect(() => {
     if (!isTauri()) return

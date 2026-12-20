@@ -2,7 +2,7 @@ import type { DistributionConfigureRequest, DistributionSettingsView, PluginCata
 
 interface DistributionSource {
   settings: () => Promise<DistributionSettingsView>
-  catalog: () => Promise<PluginCatalogSnapshot>
+  catalog: (installedOnly: boolean) => Promise<PluginCatalogSnapshot>
   configure: (request: DistributionConfigureRequest) => Promise<DistributionSettingsView>
 }
 
@@ -12,28 +12,43 @@ interface CatalogState {
   loading: boolean
   saving: boolean
   errorCode: string | null
+  installedOnly: boolean
+  checkedAt: number
+  retryAt: number
 }
 
 /** UI requests have their own ordering so old IPC responses cannot restore a replaced code's view. */
 export function createDistributionCatalogState(source: DistributionSource) {
-  let state: CatalogState = { settings: null, catalog: null, loading: false, saving: false, errorCode: null }
+  const initial: CatalogState = { settings: null, catalog: null, loading: false, saving: false, errorCode: null, installedOnly: true, checkedAt: 0, retryAt: 0 }
+  let state = initial
   let revision = 0
   const subscribers = new Set<() => void>()
   const publish = (changes: Partial<CatalogState>) => {
     state = { ...state, ...changes }
     for (const subscriber of subscribers) subscriber()
   }
-  const refresh = async () => {
-    if (state.saving) return
+  const expire = (now = Date.now()) => {
+    const { settings, catalog } = state
+    if (!settings?.expiresAt || settings.credentialState !== 'valid' || !(Date.parse(settings.expiresAt) <= now)) return
+    publish({
+      settings: { ...settings, credentialState: 'expired' },
+      catalog: catalog && {
+        ...catalog, credentialState: 'expired',
+        plugins: catalog.plugins.filter(item => item.registration.visibility === 'public'),
+      },
+    })
+  }
+  const refresh = async (installedOnly = false) => {
+    if (state.saving || state.retryAt > Date.now()) return
     const request = ++revision
-    publish({ loading: true, errorCode: null })
+    publish({ loading: true, errorCode: null, installedOnly, checkedAt: Date.now() })
     try {
       if (!state.settings) {
         const settings = await source.settings()
         if (request !== revision) return
         publish({ settings })
       }
-      const catalog = await source.catalog()
+      const catalog = await source.catalog(installedOnly)
       if (request !== revision) return
       // Read after catalog authorization has updated the safe credential status.
       const settings = await source.settings()
@@ -46,7 +61,12 @@ export function createDistributionCatalogState(source: DistributionSource) {
             ? catalog.plugins.filter((item) => item.registration.visibility === 'public')
             : catalog.plugins,
         }
-        publish({ settings, catalog: visible })
+        publish({
+          settings, catalog: visible,
+          errorCode: visible ? null : 'CATALOG_CHANGED',
+          retryAt: visible?.status === 'rate_limited' ? Date.now() + (visible.retryAfterSeconds ?? 0) * 1000 : 0,
+        })
+        expire()
       }
     } catch (error) {
       if (request === revision) publish({ catalog: unavailableSnapshot(state.catalog), errorCode: safeErrorCode(error) })
@@ -59,19 +79,21 @@ export function createDistributionCatalogState(source: DistributionSource) {
     const current = ++revision
     const previous = state
     // Discard visible restricted data while the old credential is being replaced.
-    publish({ catalog: null, saving: true, loading: false, errorCode: null })
+    publish({ catalog: null, saving: true, loading: false, errorCode: null, retryAt: 0 })
     try {
       const settings = await source.configure(request)
       if (current !== revision) return
       publish({ settings, saving: false })
-      await refresh()
+      await refresh(previous.installedOnly)
     } catch (error) {
       if (current === revision) publish({
         settings: previous.settings,
         catalog: previous.catalog,
+        retryAt: previous.retryAt,
         saving: false,
         errorCode: safeErrorCode(error),
       })
+      expire()
     }
   }
   return {
@@ -79,7 +101,8 @@ export function createDistributionCatalogState(source: DistributionSource) {
     subscribe(listener: () => void) { subscribers.add(listener); return () => { subscribers.delete(listener) } },
     refresh,
     configure,
-    reset() { revision++; publish({ settings: null, catalog: null, loading: false, saving: false, errorCode: null }) },
+    expire,
+    reset() { revision++; publish(initial) },
     invalidate() { revision++; },
   }
 }

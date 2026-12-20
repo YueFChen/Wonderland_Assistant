@@ -8,6 +8,7 @@ import { orderPluginCards, primaryPluginEntries } from '../plugins/pluginEntries
 import { orderContributions, useWorkspaceLayout } from '../plugins/workspaceLayout'
 import { usePlugins } from '../plugins/api'
 import { PluginManagement } from './PluginManagement'
+import { PluginUpdateCount } from '../components/PluginUpdateProvider'
 import { t } from '../i18n'
 import './WorkspacePage.css'
 
@@ -194,7 +195,7 @@ export function WorkspacePage() {
             className="app-button"
           >
             <Puzzle className="h-4 w-4" aria-hidden />
-            {managingPlugins ? t('workspace.backToActivities') : t('workspace.pluginManagement')}
+            {managingPlugins ? t('workspace.backToActivities') : <>{t('workspace.pluginManagement')}<PluginUpdateCount /></>}
           </button>
           <button
             type="button"

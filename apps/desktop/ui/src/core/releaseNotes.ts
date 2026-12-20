@@ -4,8 +4,10 @@ const releaseDateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long' }
 export function releaseNotesPreview(body: string | null | undefined, limit = 260): string {
   const text = (body ?? '')
     .replace(/^[ \t]*(```|~~~)[^\n]*\n?/gm, '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/<[^>]*>/g, '')
+    .replace(/!?\[([^\]]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+    // Preserve inline code, autolinks and comparisons when stripping HTML tags.
+    .replace(/(`[^`\n]+`)|<(https?:\/\/[^<>\s]+)>|<\/?[a-z][\w-]*(?:\s[^<>]*)?\/?>/gi,
+      (_match, code?: string, link?: string) => code ?? link ?? '')
     .replace(/^[ \t]*\|?[ \t:|-]+\|[ \t]*$/gm, '')
     .replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_match, row: string) => row.split('|').map(cell => cell.trim()).join(' · '))
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gm, '')

@@ -37,10 +37,12 @@
 | `wla plugins distribution status` | 安全配置，不返回访问码 |
 | `wla plugins distribution source <https-origin> --yes` | 设置单一来源；`clear-source --yes` 显式清源 |
 | `wla plugins distribution set-code --stdin --yes` | 仅从 stdin 读码；`clear-code --yes` 清码，不允许在参数中传原码 |
-| `wla plugins install-online <plugin-id> --yes [--approve-source-change] [--repair 或 --rollback]` | 安装／更新指定插件；可显式修复同版本或跟随当前渠道回退，重新在线授权并核对原发布公钥 |
-| `wla plugins update <plugin-id> --yes [--approve-source-change]` | 仅更新已安装插件 |
+| `wla plugins install-online <plugin-id> --yes [--approve-source-change] [--approve-publisher-change <old-key> <new-key>] [--repair 或 --rollback]` | 安装或更新指定插件，可显式修复同版本或跟随当前渠道回退。每次重新在线授权并核对发布公钥 |
+| `wla plugins update <plugin-id> --yes [--approve-source-change] [--approve-publisher-change <old-key> <new-key>]` | 仅更新已安装插件 |
 | `wla web downloads list` | 查看所有设备待领／活跃下载，要求当前桌面 |
 | `wla web downloads discard <download-id> --yes` | 移除指定交付并停止 reader，不删除用户原文件 |
+
+发布者变更时，先用 `wla plugins catalog` 查看对应插件的 `recordedPublisherKey` 和 `registration.signingPublicKey`。新代码可以访问原插件的数据和密钥。核实变更后，用 `--approve-publisher-change` 依次传入这两把公钥（各 64 位小写十六进制）。`--yes` 和 `--approve-source-change` 均不能代替此授权。公钥与确认时不符、包签名无效或本地身份记录损坏时会拒绝安装。成功安装后才保留新公钥。
 
 分发不回退 GitHub；设置码通过敏感 IPC 载荷发送，旧进程不支持时明确拒绝，不降级为参数。离线快照只展示，获取需联网。完整规则由独立文档仓库的 `docs/PLUGIN-DISTRIBUTION-CONTRACT.md` 维护。
 

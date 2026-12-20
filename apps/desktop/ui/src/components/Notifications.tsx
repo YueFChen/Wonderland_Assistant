@@ -2,20 +2,13 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { AlertCircle, CheckCircle2, Info, TriangleAlert, X } from 'lucide-react'
 
 import { t } from '../i18n'
+import { MAX_HOME_NOTICES, syncHomeNotifications, type HomeNotification } from '../core/homeNotifications'
+export type { HomeNotification } from '../core/homeNotifications'
 
 const HOME_NOTICE_KEY = 'wonderland.home.notifications.v1'
 const HOME_NOTICE_EVENT = 'wonderland:home-notifications-change'
-const MAX_HOME_NOTICES = 8
 
 export type NotificationTone = 'info' | 'success' | 'warning' | 'error'
-
-export interface HomeNotification {
-  id: string
-  title: string
-  message: string
-  href?: string
-  createdAt: number
-}
 
 interface ToastNotification {
   id: string
@@ -27,9 +20,8 @@ interface ToastNotification {
 interface NotificationContextValue {
   homeNotifications: HomeNotification[]
   notify: (message: string, options?: { tone?: NotificationTone; durationMs?: number }) => void
-  publishHomeNotification: (notification: Omit<HomeNotification, 'createdAt'>) => void
+  syncHomeNotice: (prefix: string, notification?: Omit<HomeNotification, 'createdAt'>) => void
   dismissHomeNotification: (id: string) => void
-  clearHomeNotifications: (prefix: string) => void
 }
 
 const NotificationContext = createContext<NotificationContextValue | null>(null)
@@ -38,6 +30,7 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastNotification[]>([])
   const [homeNotifications, setHomeNotifications] = useState(readHomeNotifications)
   const nextId = useRef(0)
+  const dismissed = useRef(new Set<string>())
 
   const dismissToast = useCallback((id: string) => {
     setToasts((current) => current.filter((item) => item.id !== id))
@@ -53,26 +46,19 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     }].slice(-4))
   }, [])
 
-  const publishHomeNotification = useCallback((notification: Omit<HomeNotification, 'createdAt'>) => {
+  const syncHomeNotice = useCallback((prefix: string, notification?: Omit<HomeNotification, 'createdAt'>) => {
+    const offer = notification ? { ...notification, createdAt: Date.now() } : null
     setHomeNotifications((current) => {
-      const next = [{ ...notification, createdAt: Date.now() }, ...current.filter((item) => item.id !== notification.id)]
-        .slice(0, MAX_HOME_NOTICES)
-      saveHomeNotifications(next)
+      const next = syncHomeNotifications(current, prefix, offer, dismissed.current)
+      if (next !== current) saveHomeNotifications(next)
       return next
     })
   }, [])
 
   const dismissHomeNotification = useCallback((id: string) => {
+    dismissed.current.add(id)
     setHomeNotifications((current) => {
       const next = current.filter((item) => item.id !== id)
-      saveHomeNotifications(next)
-      return next
-    })
-  }, [])
-
-  const clearHomeNotifications = useCallback((prefix: string) => {
-    setHomeNotifications((current) => {
-      const next = current.filter((item) => !item.id.startsWith(prefix))
       saveHomeNotifications(next)
       return next
     })
@@ -91,10 +77,9 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const context = useMemo(() => ({
     homeNotifications,
     notify,
-    publishHomeNotification,
+    syncHomeNotice,
     dismissHomeNotification,
-    clearHomeNotifications,
-  }), [homeNotifications, notify, publishHomeNotification, dismissHomeNotification, clearHomeNotifications])
+  }), [homeNotifications, notify, syncHomeNotice, dismissHomeNotification])
 
   return (
     <NotificationContext.Provider value={context}>

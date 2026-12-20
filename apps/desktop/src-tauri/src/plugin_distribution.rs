@@ -94,6 +94,8 @@ pub(crate) struct PluginCatalogEntry {
     pub(crate) signing_public_key: String,
     pub(crate) version: String,
     pub(crate) release_notes_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release_notes: Option<String>,
     pub(crate) download_url: String,
     pub(crate) sha256: String,
     pub(crate) size_bytes: u64,
@@ -107,6 +109,9 @@ pub(crate) struct PluginCatalogEntry {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PluginCatalogItem {
+    // Added only to the outgoing snapshot, never sourced from catalog cache.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub(crate) recorded_publisher_key: Option<String>,
     pub(crate) registration: PluginCatalogRegistration,
     pub(crate) entry: Option<PluginCatalogEntry>,
     pub(crate) compatible: bool,
@@ -141,9 +146,18 @@ pub(crate) enum CatalogInstallMode {
     Rollback,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PublisherChangeApproval {
+    pub(crate) previous_public_key: String,
+    pub(crate) new_public_key: String,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CatalogInstallRequest {
+    #[serde(default)]
+    pub(crate) approved_publisher_change: Option<PublisherChangeApproval>,
     pub(crate) plugin_id: String,
     pub(crate) version: String,
     pub(crate) expected_sha256: String,
@@ -210,6 +224,8 @@ struct UpdatePayload {
     id: String,
     version: String,
     release_notes_url: Option<String>,
+    #[serde(default)]
+    release_notes: serde_json::Value,
     download_url: String,
     sha256: String,
     size_bytes: u64,
@@ -218,6 +234,25 @@ struct UpdatePayload {
     platform: PluginPlatform,
     #[serde(default)]
     dependencies: Vec<PluginDependency>,
+}
+
+struct RecentCatalog {
+    generation: u64,
+    at: Instant,
+    ids: Option<BTreeSet<String>>,
+    snapshot: PluginCatalogSnapshot,
+}
+
+fn installed_ids(installed: &[PluginRuntimeState], origin: &str) -> BTreeSet<String> {
+    installed
+        .iter()
+        .filter(|state| {
+            state.installation_source.as_ref().is_some_and(|source| {
+                source.kind == "catalog" && source.origin.eq_ignore_ascii_case(origin)
+            })
+        })
+        .map(|state| state.manifest.id.clone())
+        .collect()
 }
 
 struct RuntimeState {
@@ -234,7 +269,7 @@ struct RuntimeState {
     request_sequence: u64,
     public_cache: Option<CacheFile>,
     restricted_cache: Option<CacheFile>,
-    recent: Option<(u64, Instant, PluginCatalogSnapshot)>,
+    recent: Option<RecentCatalog>,
 }
 
 impl Default for RuntimeState {
@@ -527,7 +562,36 @@ impl PluginDistributionService {
         &self,
         installed: &[PluginRuntimeState],
     ) -> Result<PluginCatalogSnapshot, PluginError> {
-        match tokio::time::timeout(CATALOG_BUDGET, self.catalog_inner(installed)).await {
+        self.catalog_scoped(installed, false).await
+    }
+
+    pub(crate) async fn catalog_installed(
+        &self,
+        installed: &[PluginRuntimeState],
+    ) -> Result<PluginCatalogSnapshot, PluginError> {
+        let mut snapshot = self.catalog_scoped(installed, true).await?;
+        // Offline and error paths can return the full cached catalog.
+        let ids = installed_ids(
+            installed,
+            snapshot.source_url.as_deref().unwrap_or_default(),
+        );
+        snapshot
+            .plugins
+            .retain(|item| ids.contains(&item.registration.id));
+        Ok(snapshot)
+    }
+
+    async fn catalog_scoped(
+        &self,
+        installed: &[PluginRuntimeState],
+        installed_only: bool,
+    ) -> Result<PluginCatalogSnapshot, PluginError> {
+        match tokio::time::timeout(
+            CATALOG_BUDGET,
+            self.catalog_inner(installed, installed_only),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Ok(self.fallback_snapshot(
                 installed,
@@ -540,6 +604,7 @@ impl PluginDistributionService {
     async fn catalog_inner(
         &self,
         installed: &[PluginRuntimeState],
+        installed_only: bool,
     ) -> Result<PluginCatalogSnapshot, PluginError> {
         let requested_at = Instant::now();
         let _gate = self.catalog_gate.lock().await;
@@ -557,16 +622,32 @@ impl PluginDistributionService {
                 ));
             }
         };
+        let ids = installed_only.then(|| installed_ids(installed, context.source.as_str()));
         {
             let state = self
                 .state
                 .lock()
                 .map_err(|_| failure("CREDENTIAL_STORE_UNAVAILABLE"))?;
-            if let Some((generation, at, snapshot)) = &state.recent
-                && *generation == context.generation
-                && *at >= requested_at
+            if ids.as_ref().is_some_and(BTreeSet::is_empty) {
+                // No applicable plugins. Do not contact the service or touch either cache.
+                return Ok(PluginCatalogSnapshot {
+                    source_url: Some(context.source.as_str().into()),
+                    generated_at: None,
+                    fetched_at: None,
+                    stale: false,
+                    status: "ready".into(),
+                    credential_state: state.credential_state.clone(),
+                    retry_after_seconds: None,
+                    message: credential_message(&state),
+                    plugins: Vec::new(),
+                });
+            }
+            if let Some(recent) = &state.recent
+                && recent.generation == context.generation
+                && recent.at >= requested_at
+                && recent.ids == ids
             {
-                let mut snapshot = snapshot.clone();
+                let mut snapshot = recent.snapshot.clone();
                 apply_installed(&mut snapshot, installed);
                 return Ok(snapshot);
             }
@@ -596,7 +677,10 @@ impl PluginDistributionService {
         // lost entries now, even if individual manifests subsequently fail or time out.
         self.accept_live_scope(&mut context, &index);
         self.ensure_current(&context)?;
-        let mut pending = index.plugins.into_iter();
+        let mut pending = index.plugins.into_iter().filter(|registration| {
+            ids.as_ref()
+                .is_none_or(|ids| ids.contains(&registration.id))
+        });
         let mut tasks = JoinSet::new();
         for registration in pending.by_ref().take(8) {
             spawn_update(
@@ -608,7 +692,8 @@ impl PluginDistributionService {
         }
         let mut items = Vec::new();
         let mut item_bytes = 0usize;
-        let mut first_error = None;
+        let mut notes_bytes = 0usize;
+        let mut rate_limit = None;
         while let Some(result) = tasks.join_next().await {
             let (registration, result) = result.map_err(|_| failure("DISTRIBUTION_UNAVAILABLE"))?;
             let (entry, error) = match result {
@@ -644,10 +729,16 @@ impl PluginDistributionService {
                 }
                 Err(error) => (None, Some(http_failure(error))),
             };
-            if let Some(error) = &error {
-                first_error.get_or_insert_with(|| error.clone());
+            if let Some(error) = &error
+                && error.code == "RATE_LIMITED"
+                && rate_limit
+                    .as_ref()
+                    .is_none_or(|old| retry_seconds(error) > retry_seconds(old))
+            {
+                rate_limit = Some(error.clone());
             }
-            let item = PluginCatalogItem {
+            let mut item = PluginCatalogItem {
+                recorded_publisher_key: None,
                 registration,
                 entry,
                 compatible: false,
@@ -657,6 +748,11 @@ impl PluginDistributionService {
                 stale: error.is_some(),
                 error,
             };
+            // Keep optional notes within a separate budget so they cannot crowd out updates.
+            let notes = item
+                .entry
+                .as_mut()
+                .and_then(|entry| entry.release_notes.take());
             item_bytes = item_bytes.saturating_add(
                 serde_json::to_vec(&item)
                     .map_err(|_| failure("INVALID_CATALOG"))?
@@ -664,6 +760,13 @@ impl PluginDistributionService {
             );
             if item_bytes > MAX_SNAPSHOT_BYTES - 4096 {
                 return Ok(self.fallback_for_error(installed, failure("RESOURCE_LIMIT")));
+            }
+            if let (Some(entry), Some(notes)) = (item.entry.as_mut(), notes) {
+                let size = serde_json::to_vec(&notes).map_or(MAX_SNAPSHOT_BYTES, |v| v.len() + 16);
+                notes_bytes += size;
+                if notes_bytes <= MAX_SNAPSHOT_BYTES - 4096 - item_bytes {
+                    entry.release_notes = Some(notes);
+                }
             }
             items.push(item);
             if let Some(registration) = pending.next() {
@@ -676,7 +779,21 @@ impl PluginDistributionService {
             }
         }
         items.sort_by(|left, right| left.registration.id.cmp(&right.registration.id));
-        self.commit_catalog(&context, index.generated_at, items, installed, first_error)
+        if item_bytes + notes_bytes > MAX_SNAPSHOT_BYTES - 4096 {
+            for entry in items.iter_mut().filter_map(|item| item.entry.as_mut()) {
+                entry.release_notes = None;
+            }
+        }
+        // A failed manifest only disables that item. Preserve a global failure if
+        // nothing could be checked, or if the service imposed a retry window.
+        let problem = rate_limit.or_else(|| {
+            if items.iter().any(|item| item.entry.is_some()) {
+                None
+            } else {
+                items.iter().find_map(|item| item.error.clone())
+            }
+        });
+        self.commit_catalog(&context, index.generated_at, items, installed, problem, ids)
     }
 
     #[cfg(test)]
@@ -1031,6 +1148,7 @@ impl PluginDistributionService {
         items: Vec<PluginCatalogItem>,
         installed: &[PluginRuntimeState],
         problem: Option<PluginError>,
+        ids: Option<BTreeSet<String>>,
     ) -> Result<PluginCatalogSnapshot, PluginError> {
         let mut state = self
             .state
@@ -1045,56 +1163,59 @@ impl PluginDistributionService {
             ));
         }
         let fetched_at = Utc::now().to_rfc3339();
-        let public = CacheFile {
-            schema_version: 2,
-            source_url: context.source.as_str().into(),
-            credential_identity: None,
-            generated_at: generated_at.clone(),
-            fetched_at: fetched_at.clone(),
-            plugins: items
+        // Partial refreshes must never replace the full offline directory.
+        if ids.is_none() {
+            let public = CacheFile {
+                schema_version: 2,
+                source_url: context.source.as_str().into(),
+                credential_identity: None,
+                generated_at: generated_at.clone(),
+                fetched_at: fetched_at.clone(),
+                plugins: items
+                    .iter()
+                    .filter(|item| item.registration.visibility == "public")
+                    .cloned()
+                    .collect(),
+            };
+            let restricted = CacheFile {
+                schema_version: 2,
+                source_url: context.source.as_str().into(),
+                credential_identity: context.identity.clone(),
+                generated_at: generated_at.clone(),
+                fetched_at: fetched_at.clone(),
+                plugins: items
+                    .iter()
+                    .filter(|item| item.registration.visibility == "restricted")
+                    .cloned()
+                    .collect(),
+            };
+            let old_ids: BTreeSet<_> = state
+                .restricted_cache
+                .as_ref()
+                .into_iter()
+                .flat_map(|cache| &cache.plugins)
+                .map(|item| item.registration.id.clone())
+                .collect();
+            let new_ids: BTreeSet<_> = restricted
+                .plugins
                 .iter()
-                .filter(|item| item.registration.visibility == "public")
-                .cloned()
-                .collect(),
-        };
-        let restricted = CacheFile {
-            schema_version: 2,
-            source_url: context.source.as_str().into(),
-            credential_identity: context.identity.clone(),
-            generated_at: generated_at.clone(),
-            fetched_at: fetched_at.clone(),
-            plugins: items
-                .iter()
-                .filter(|item| item.registration.visibility == "restricted")
-                .cloned()
-                .collect(),
-        };
-        let old_ids: BTreeSet<_> = state
-            .restricted_cache
-            .as_ref()
-            .into_iter()
-            .flat_map(|cache| &cache.plugins)
-            .map(|item| item.registration.id.clone())
-            .collect();
-        let new_ids: BTreeSet<_> = restricted
-            .plugins
-            .iter()
-            .map(|item| item.registration.id.clone())
-            .collect();
-        if old_ids != new_ids {
-            state.generation = state.generation.wrapping_add(1);
-        }
-        state.public_cache = Some(public);
-        state.restricted_cache = if context.code.is_some() {
-            Some(restricted)
-        } else {
-            None
-        };
-        if let Some(cache) = &state.public_cache {
-            let _ = persist_cache(&self.app_data_dir.join(PUBLIC_CACHE_FILE), cache);
-        }
-        if !self.write_restricted_cache(&state) {
-            state.warning = Some("受限目录快照无法保存；当前同步结果仍可展示。".into());
+                .map(|item| item.registration.id.clone())
+                .collect();
+            if old_ids != new_ids {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            state.public_cache = Some(public);
+            state.restricted_cache = if context.code.is_some() {
+                Some(restricted)
+            } else {
+                None
+            };
+            if let Some(cache) = &state.public_cache {
+                let _ = persist_cache(&self.app_data_dir.join(PUBLIC_CACHE_FILE), cache);
+            }
+            if !self.write_restricted_cache(&state) {
+                state.warning = Some("受限目录快照无法保存；当前同步结果仍可展示。".into());
+            }
         }
         let mut snapshot = PluginCatalogSnapshot {
             source_url: Some(context.source.as_str().into()),
@@ -1119,7 +1240,12 @@ impl PluginDistributionService {
                 item.installable = false;
             }
         }
-        state.recent = Some((state.generation, Instant::now(), snapshot.clone()));
+        state.recent = Some(RecentCatalog {
+            generation: state.generation,
+            at: Instant::now(),
+            ids,
+            snapshot: snapshot.clone(),
+        });
         Ok(snapshot)
     }
 
@@ -1361,7 +1487,7 @@ fn apply_installed(snapshot: &mut PluginCatalogSnapshot, installed: &[PluginRunt
                 Some(current) => match Version::parse(current)
                     .ok()
                     .zip(Version::parse(&entry.version).ok())
-                    .map(|(a, b)| b.cmp(&a))
+                    .map(|(a, b)| b.cmp_precedence(&a))
                 {
                     Some(std::cmp::Ordering::Greater) => "update",
                     Some(std::cmp::Ordering::Less) => "rollback",
@@ -1385,7 +1511,7 @@ pub(crate) fn validate_install_mode(
         .map(Version::parse)
         .transpose()
         .map_err(|_| failure("INVALID_REQUEST"))?
-        .map(|current| next.cmp(&current));
+        .map(|current| next.cmp_precedence(&current));
     let allowed = match mode {
         CatalogInstallMode::Update => comparison.is_none_or(|value| value.is_gt()),
         CatalogInstallMode::Repair => comparison.is_some_and(|value| value.is_eq()),
@@ -1471,6 +1597,14 @@ fn parse_update_index(
         signing_public_key: registration.signing_public_key.clone(),
         version: payload.version,
         release_notes_url: payload.release_notes_url,
+        release_notes: match payload.release_notes {
+            serde_json::Value::String(notes)
+                if notes.encode_utf16().count() <= 20_000 && !notes.trim().is_empty() =>
+            {
+                Some(notes)
+            }
+            _ => None,
+        },
         download_url: payload.download_url,
         sha256: payload.sha256,
         size_bytes: payload.size_bytes,
@@ -2059,6 +2193,7 @@ mod tests {
     }
     fn install_request() -> CatalogInstallRequest {
         CatalogInstallRequest {
+            approved_publisher_change: None,
             plugin_id: "public_plugin".into(),
             version: "1.2.3".into(),
             expected_sha256: hex::encode(Sha256::digest(PACKAGE)),
@@ -2587,6 +2722,7 @@ mod tests {
                 old_items,
                 &[],
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(ids(&delayed), ["public_plugin"]);
@@ -2667,6 +2803,139 @@ mod tests {
             "mock requests: {:?}",
             server.requests.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn build_metadata_does_not_change_install_direction() {
+        for (mode, expected) in [
+            (CatalogInstallMode::Update, false),
+            (CatalogInstallMode::Rollback, false),
+            (CatalogInstallMode::Repair, true),
+        ] {
+            assert_eq!(
+                validate_install_mode(mode, "1.0.0+b", Some("1.0.0+a")).is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn release_notes_are_optional_and_bounded() {
+        let server = MockServer::start(|_, _, _| MockReply::status(404));
+        let origin = server.source.as_str();
+        let registration =
+            serde_json::from_value(registration(origin, "public_plugin", false)).unwrap();
+        let mut index = update_index(origin, "public_plugin", PACKAGE);
+        for (notes, expected) in [
+            (serde_json::json!("## 修复"), Some("## 修复")),
+            (serde_json::json!({"text":"bad"}), None),
+            (serde_json::json!("😃".repeat(10_001)), None),
+            (serde_json::json!("  "), None),
+        ] {
+            index["releaseNotes"] = notes;
+            let entry = parse_update_index(
+                &serde_json::to_vec(&index).unwrap(),
+                &registration,
+                &server.source,
+            )
+            .unwrap();
+            assert_eq!(entry.release_notes.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_manifest_is_isolated_but_rate_limit_blocks_the_whole_catalog() {
+        let status = Arc::new(AtomicUsize::new(503));
+        let response = status.clone();
+        let server = MockServer::start(move |path, code, origin| {
+            if path == "/v1/plugins/public_plugin/update" {
+                MockReply::status(response.load(Ordering::Relaxed) as u16)
+            } else {
+                successful_reply(path, code, origin, true)
+            }
+        });
+        let root = TestDirectory::new();
+        let service = mock_service(&root, &server.source, true);
+        for code in [503, 200, 404, 429] {
+            status.store(code, Ordering::Relaxed);
+            let snapshot = service.catalog(&[]).await.unwrap();
+            let limited = code == 429;
+            assert_eq!(
+                snapshot.status,
+                if limited { "rate_limited" } else { "ready" }
+            );
+            assert_eq!(snapshot.stale, limited);
+            assert_eq!(ids(&snapshot), ["private_plugin", "public_plugin"]);
+            assert_eq!(snapshot.plugins[0].installable, !limited);
+            let failed = &snapshot.plugins[1];
+            assert!(failed.stale && failed.error.is_some() && failed.entry.is_none());
+            assert!(!failed.installable);
+        }
+    }
+
+    #[tokio::test]
+    async fn installed_checks_only_fetch_matching_catalog_plugins_and_preserve_full_cache() {
+        let server =
+            MockServer::start(|path, code, origin| successful_reply(path, code, origin, true));
+        let root = TestDirectory::new();
+        let service = mock_service(&root, &server.source, true);
+        let origin = server.source.as_str();
+        let plugin = |id: &str, kind: &str, source: &str| -> PluginRuntimeState {
+            serde_json::from_value(serde_json::json!({
+                "manifest": {
+                    "manifestVersion":3,"id":id,"name":id,"version":"1.2.3+local",
+                    "hostCompatibility":{"minCoreVersion":"0.0.0","maxCoreVersionExclusive":"999.0.0","protocol":{"minVersion":"1.0.0","maxVersionExclusive":"2.0.0"}},
+                    "platform":{"os":"windows","architecture":"x86_64","abi":"msvc"},
+                    "backend":{"entry":"backend/plugin.exe","transport":"stdio-ndjson-v1","supportsServiceContext":true},
+                    "contract":"contract.json","remoteAccess":false,"dependencies":[]
+                },
+                "installation":"installed","enabled":false,"runtime":"stopped",
+                "installationSource":{"kind":kind,"origin":source}
+            })).unwrap()
+        };
+        let excluded = [
+            plugin("private_plugin", "local", origin),
+            plugin("public_plugin", "catalog", "https://other.example"),
+        ];
+        let empty = service.catalog_installed(&excluded).await.unwrap();
+        assert_eq!(empty.status, "ready");
+        assert!(empty.plugins.is_empty());
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert_eq!(service.catalog(&[]).await.unwrap().plugins.len(), 2);
+        for (kind, source) in [("local", origin), ("catalog", "https://other.example")] {
+            server.requests.lock().unwrap().clear();
+            let installed = [
+                plugin("private_plugin", "catalog", &origin.to_ascii_uppercase()),
+                plugin("public_plugin", kind, source),
+            ];
+            let (first, second) = tokio::join!(
+                service.catalog_installed(&installed),
+                service.catalog_installed(&installed)
+            );
+            for snapshot in [first.unwrap(), second.unwrap()] {
+                assert_eq!(ids(&snapshot), ["private_plugin"]);
+                assert_eq!(snapshot.plugins[0].action, "repair");
+            }
+            let requests = server.requests.lock().unwrap();
+            let updates: Vec<_> = requests
+                .iter()
+                .filter(|(path, _)| path.ends_with("/update"))
+                .map(|(path, _)| path.as_str())
+                .collect();
+            assert_eq!(updates, ["/v1/plugins/private_plugin/update"]);
+            assert_eq!(
+                service
+                    .state
+                    .lock()
+                    .unwrap()
+                    .public_cache
+                    .as_ref()
+                    .unwrap()
+                    .plugins
+                    .len(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

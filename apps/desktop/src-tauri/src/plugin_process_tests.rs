@@ -453,13 +453,33 @@ fn failed_preference_commit_restores_same_version_package_and_keeps_data() {
 #[test]
 #[ignore = "Build the independent direct-plugin fixture first"]
 fn failed_online_start_rolls_back_first_publisher_pin_with_the_old_installation() {
+    check_publisher_transaction(None, false);
+}
+
+#[test]
+#[ignore = "Build the independent direct-plugin fixture first"]
+fn publisher_change_commits_only_after_successful_installation() {
+    check_publisher_transaction(Some("a".repeat(64)), false);
+    check_publisher_transaction(Some("a".repeat(64)), true);
+}
+
+fn check_publisher_transaction(previous: Option<String>, valid_backend: bool) {
     let fixture = Fixture::new(Arc::new(TestEnvironment::default()));
+    if let Some(key) = &previous {
+        let mut state = fixture.manager.inner.state.lock().unwrap();
+        state.preferences.publisher_identities["a"] = json!(key);
+        persist_preferences(&fixture.root, &state.preferences).unwrap();
+    }
     let incoming = fixture.root.join("incoming");
     fs::create_dir_all(incoming.join("backend")).unwrap();
     let installed = fixture.root.join("installed-plugins/a/0.0.0");
     let mut manifest: Value =
         serde_json::from_slice(&fs::read(installed.join("manifest.json")).unwrap()).unwrap();
-    manifest["version"] = json!("0.0.1");
+    // The fixture handshake always identifies itself as 0.0.0. Exercise a
+    // same-version repair for success and a failed version update for rollback.
+    if !valid_backend {
+        manifest["version"] = json!("0.0.1");
+    }
     manifest["author"] = json!("Fixture author");
     fs::write(
         incoming.join("manifest.json"),
@@ -471,11 +491,19 @@ fn failed_online_start_rolls_back_first_publisher_pin_with_the_old_installation(
         incoming.join("contract.json"),
     )
     .unwrap();
-    fs::write(
-        incoming.join("backend/fixture.exe"),
-        b"invalid executable for rollback test",
-    )
-    .unwrap();
+    if valid_backend {
+        fs::copy(
+            installed.join("backend/fixture.exe"),
+            incoming.join("backend/fixture.exe"),
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            incoming.join("backend/fixture.exe"),
+            b"invalid executable for rollback test",
+        )
+        .unwrap();
+    }
     let files=["backend/fixture.exe","contract.json","manifest.json"].into_iter().map(|path|json!({"path":path,"sha256":hex::encode(Sha256::digest(fs::read(incoming.join(path)).unwrap()))})).collect::<Vec<_>>();
     let checksums = serde_json::to_vec(&json!({"algorithm":"sha256","files":files})).unwrap();
     fs::write(incoming.join("checksums.json"), &checksums).unwrap();
@@ -485,11 +513,21 @@ fn failed_online_start_rolls_back_first_publisher_pin_with_the_old_installation(
         serde_json::to_vec(&signature).unwrap(),
     )
     .unwrap();
-    let result = fixture.manager.install_transaction(
+    let approval = previous
+        .clone()
+        .map(|previous_public_key| PublisherChangeApproval {
+            previous_public_key,
+            new_public_key: signature.public_key.clone(),
+        });
+    let _lock = fixture.manager.inner.management.lock().unwrap();
+    let result = fixture.manager.install_transaction_locked(
         incoming,
-        false,
+        valid_backend,
         None,
-        Some(&signature.public_key),
+        Some(PublisherReview {
+            key: &signature.public_key,
+            approval: approval.as_ref(),
+        }),
         PluginInstallSource {
             kind: "catalog".into(),
             origin: "https://fixture.example".into(),
@@ -497,11 +535,25 @@ fn failed_online_start_rolls_back_first_publisher_pin_with_the_old_installation(
         },
         true,
     );
-    assert!(result.is_err());
-    assert_eq!(fixture.snapshot("a").manifest.version, "0.0.0");
+    drop(_lock);
     let preferences = load_preferences(&fixture.root).unwrap();
-    assert_eq!(publisher_key(&preferences, "a").unwrap(), None);
-    assert_eq!(preferences.active_versions["a"], "0.0.0");
+    if valid_backend {
+        result.unwrap();
+        assert_eq!(
+            publisher_key(&preferences, "a").unwrap(),
+            Some(signature.public_key)
+        );
+        assert_eq!(preferences.active_versions["a"], "0.0.0");
+        assert_eq!(
+            fixture.snapshot("a").manifest.author.as_deref(),
+            Some("Fixture author")
+        );
+    } else {
+        assert!(result.is_err());
+        assert_eq!(fixture.snapshot("a").manifest.version, "0.0.0");
+        assert_eq!(publisher_key(&preferences, "a").unwrap(), previous);
+        assert_eq!(preferences.active_versions["a"], "0.0.0");
+    }
 }
 
 #[test]

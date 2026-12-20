@@ -8,7 +8,7 @@ use wonderland_plugin_protocol::PluginError;
 
 use crate::plugin_distribution::{
     CatalogInstallMode, CatalogInstallRequest, DistributionConfigureRequest, PluginCatalogEntry,
-    PluginCatalogSnapshot,
+    PluginCatalogSnapshot, PublisherChangeApproval,
 };
 use crate::plugin_manager::PluginManager;
 
@@ -28,6 +28,7 @@ enum Command<'a> {
         update: bool,
         mode: CatalogInstallMode,
         approve_source_change: bool,
+        approved_publisher_change: Option<PublisherChangeApproval>,
     },
 }
 
@@ -112,8 +113,35 @@ fn parse(args: &[String]) -> Option<Result<Command<'_>, PluginError>> {
                 _ => Err(invalid()),
             },
             "install-online" | "update" if args.len() >= 3 => {
+                let mut options = args[3..].to_vec();
+                let approved_publisher_change = if let Some(i) = options
+                    .iter()
+                    .position(|arg| arg == "--approve-publisher-change")
+                {
+                    let [previous, new] = options.get(i + 1..i + 3).ok_or_else(invalid)? else {
+                        return Err(invalid());
+                    };
+                    if previous == new
+                        || [previous, new].iter().any(|key| {
+                            key.len() != 64
+                                || !key
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    let approval = PublisherChangeApproval {
+                        previous_public_key: previous.clone(),
+                        new_public_key: new.clone(),
+                    };
+                    options.drain(i..i + 3);
+                    Some(approval)
+                } else {
+                    None
+                };
                 flags(
-                    &args[3..],
+                    &options,
                     &["--yes", "--approve-source-change", "--repair", "--rollback"],
                 )?;
                 let repair = args[3..].iter().any(|value| value == "--repair");
@@ -132,6 +160,7 @@ fn parse(args: &[String]) -> Option<Result<Command<'_>, PluginError>> {
                     return Err(error("INVALID_REQUEST", "Plugin ID is invalid."));
                 }
                 Ok(Command::Install {
+                    approved_publisher_change,
                     id,
                     update: kind == "update",
                     mode: if repair {
@@ -225,6 +254,7 @@ fn install_entry<'a>(
                 | "INVALID_UPDATE_MANIFEST"
                 | "INVALID_CATALOG"
                 | "INVALID_DISTRIBUTION_SOURCE"
+                | "PUBLISHER_IDENTITY_UNAVAILABLE"
                 | "RESOURCE_LIMIT"
                 | "NOT_AVAILABLE"
                 | "INCOMPATIBLE_CORE"
@@ -307,7 +337,7 @@ pub(crate) fn run(
                 })
             }
             Command::Catalog => manager.block_on_distribution(async {
-                tokio::time::timeout(COMMAND_TIMEOUT, manager.catalog_snapshot())
+                tokio::time::timeout(COMMAND_TIMEOUT, manager.catalog_snapshot(false))
                     .await
                     .map_err(|_| {
                         error(
@@ -326,6 +356,7 @@ pub(crate) fn run(
                 update,
                 mode,
                 approve_source_change,
+                approved_publisher_change,
             } => {
                 if update
                     && !manager
@@ -340,9 +371,15 @@ pub(crate) fn run(
                 }
                 manager.block_on_distribution(async {
                     tokio::time::timeout(COMMAND_TIMEOUT, async {
-                        let snapshot = manager.catalog_snapshot().await?;
+                        let snapshot = manager.catalog_snapshot(false).await?;
                         let entry = install_entry(&snapshot, id)?;
-                        let states = manager.install_catalog_request(CatalogInstallRequest { plugin_id: id.into(), version: entry.version.clone(), expected_sha256: entry.sha256.clone(), approved_source_change: approve_source_change, mode, operation_id: None, expected_source_url: Some(entry.source_url.clone()) }).await?;
+                        let states = manager.install_catalog_request(CatalogInstallRequest {
+                            plugin_id: id.into(), version: entry.version.clone(),
+                            expected_sha256: entry.sha256.clone(),
+                            approved_source_change: approve_source_change,
+                            approved_publisher_change, mode, operation_id: None,
+                            expected_source_url: Some(entry.source_url.clone()),
+                        }).await?;
                         Ok(json!({ "plugins": states }))
                     }).await.map_err(|_| error("DISTRIBUTION_RESULT_PENDING", "The operation did not return within its time budget. Its result is unknown; check `plugins list` before retrying."))?
                 })
@@ -353,6 +390,42 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn publisher_change_requires_explicit_key_pair_and_confirmation() {
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let parse_install =
+            |args: &[&str]| -> Result<Option<PublisherChangeApproval>, PluginError> {
+                let words = ["plugins", "update", "editor"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                match parse(&words).unwrap()? {
+                    Command::Install {
+                        approved_publisher_change,
+                        ..
+                    } => Ok(approved_publisher_change),
+                    _ => unreachable!(),
+                }
+            };
+        let option = "--approve-publisher-change";
+        assert_eq!(
+            parse_install(&["--yes", "--approve-source-change"]).unwrap(),
+            None
+        );
+        assert!(parse_install(&[option, &old, &new]).is_err());
+        assert!(parse_install(&["--yes", option, &old]).is_err());
+        assert!(parse_install(&["--yes", option, &old, &old]).is_err());
+        assert!(parse_install(&["--yes", option, &old, "invalid"]).is_err());
+        assert!(parse_install(&["--yes", option, &old, &new, option, &old, &new]).is_err());
+        let approval = parse_install(&[option, &old, &new, "--yes"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(approval.previous_public_key, old);
+        assert_eq!(approval.new_public_key, new);
+    }
+
     #[test]
     fn repair_and_rollback_flags_require_confirmation_and_cannot_be_combined() {
         let args = |values: &[&str]| {
@@ -487,6 +560,7 @@ mod tests {
 
         let mut invalid = snapshot("invalid_response");
         invalid.plugins.push(PluginCatalogItem {
+            recorded_publisher_key: None,
             registration: PluginCatalogRegistration {
                 id: "editor".into(),
                 name: "Editor".into(),

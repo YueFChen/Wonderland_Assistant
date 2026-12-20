@@ -11,6 +11,10 @@ import { PluginIcon } from '../plugins/icons'
 import { t, type MessageKey } from '../i18n'
 import { ToggleSwitch } from '../components/ToggleSwitch'
 import { isWebClient } from '../core/transport'
+import { usePluginUpdates } from '../components/PluginUpdateProvider'
+import { catalogErrorMessageKey } from '../plugins/catalogErrors'
+import { publisherChange, type CatalogItem } from '../plugins/pluginUpdates'
+import { releaseNotesPreview } from '../core/releaseNotes'
 
 export function PluginManagement({ states, error, setStates }: {
   states: PluginRuntimeState[] | null
@@ -21,6 +25,23 @@ export function PluginManagement({ states, error, setStates }: {
   const operation = usePluginManagement()
   const busy = operation?.id ?? ''
   const { refresh } = usePlugins()
+  const { updates, eligible, unavailable, incompatible, check, reviewInstall, snapshot } = usePluginUpdates()
+  const { catalog, loading, saving, errorCode, checkedAt, retryAt } = snapshot
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    setNow(Date.now())
+    if (retryAt <= Date.now()) return
+    const timer = window.setInterval(() => {
+      setNow(Date.now())
+      if (Date.now() >= retryAt) window.clearInterval(timer)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [retryAt])
+  const cooldown = Math.max(0, Math.ceil((retryAt - now) / 1000))
+  const checkProblem = errorCode ? t(catalogErrorMessageKey(errorCode)) :
+    catalog?.status === 'unconfigured' ? '请在安装插件页设置在线目录。' :
+    catalog?.status === 'rate_limited' ? '检查过于频繁，请稍后再试。' :
+    catalog && (catalog.stale || catalog.status !== 'ready') ? '暂时无法检查更新，请检查网络或分发源。' : ''
   const [failure, setFailure] = useState('')
   const [uninstallTarget, setUninstallTarget] = useState<PluginRuntimeState | null>(null)
   const [deletePluginData, setDeletePluginData] = useState(false)
@@ -124,7 +145,7 @@ export function PluginManagement({ states, error, setStates }: {
         </div>
         <div className="flex items-center gap-2">
         <button type="button" className="app-button app-button-quiet" aria-label="刷新插件状态" title="刷新插件状态" onClick={refresh}><RotateCw className="h-3.5 w-3.5" aria-hidden /></button>
-        {!isWebClient && <button type="button" disabled={Boolean(busy)} onClick={() => navigate('/workspace/plugins/install?filter=updates')} className="app-button">检查更新</button>}
+        {!isWebClient && <button type="button" disabled={Boolean(busy) || loading || saving || cooldown > 0} onClick={check} className="app-button">{loading ? '检查中…' : cooldown ? `${cooldown} 秒后重试` : '检查更新'}</button>}
         {!isWebClient && <button
           type="button"
           onClick={() => navigate('/workspace/plugins/install')}
@@ -137,6 +158,17 @@ export function PluginManagement({ states, error, setStates }: {
         </div>
       </header>
       <PluginManagementActivity />
+      {!isWebClient && <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-ink-muted" role="status" aria-live="polite">
+        {loading ? '正在检查当前目录安装的插件…' : checkProblem ? <span className="text-[var(--app-danger)]">{checkProblem}</span> :
+          !checkedAt ? '仅检查通过当前在线目录安装的插件，含已停用的插件。' :
+          <>
+            <span>{!eligible ? '没有来自当前在线目录的插件' : updates.size ? `${updates.size} 个插件可更新` : unavailable.size || incompatible.size ? '暂未发现可安装的更新' : '当前目录安装的插件暂无更新'}</span>
+            {incompatible.size > 0 && <span>· {incompatible.size} 个插件的新版不兼容</span>}
+            {unavailable.size > 0 && <span>· {unavailable.size} 个插件未能检查，请核对目录或访问码</span>}
+            <span className="text-ink-faint">· 上次检查 {new Date(checkedAt).toLocaleTimeString()}</span>
+          </>}
+        {updates.size > 0 && <button type="button" className="app-button app-button-quiet ml-auto" disabled={Boolean(busy) || loading} onClick={() => navigate('/workspace/plugins/install?filter=updates')}>查看可更新插件（{updates.size}）</button>}
+      </div>}
       {states && states.length > 0 && <label className="app-search-field mb-3 flex items-center gap-2"><Search className="h-4 w-4" aria-hidden /><input type="search" className="min-w-0 flex-1 bg-transparent outline-none" aria-label="搜索已安装插件" placeholder="搜索插件" value={query} onChange={event => setQuery(event.target.value)} /></label>}
 
       {error && <p role="alert" className="mb-3 rounded-lg border border-[var(--app-danger)]/25 bg-[var(--app-danger)]/5 px-3 py-2 text-xs text-[var(--app-danger)]">{t(error)}</p>}
@@ -152,6 +184,10 @@ export function PluginManagement({ states, error, setStates }: {
             <PluginCard
               key={state.manifest.id}
               state={state}
+              update={updates.get(state.manifest.id)}
+              incompatibleVersion={incompatible.get(state.manifest.id)}
+              onReview={reviewInstall}
+              checking={loading || saving}
               busy={Boolean(busy)}
               onDetails={() => setDetailsId(state.manifest.id)}
               onToggle={(enabled) => void setEnabled(state, enabled)}
@@ -206,8 +242,12 @@ export function PluginManagement({ states, error, setStates }: {
   )
 }
 
-function PluginCard({ state, busy, onToggle, onUninstall, onRetryScan, onDetails }: {
+function PluginCard({ state, update, incompatibleVersion, onReview, checking, busy, onToggle, onUninstall, onRetryScan, onDetails }: {
   state: PluginRuntimeState
+  update?: CatalogItem
+  incompatibleVersion?: string
+  onReview: (item: CatalogItem) => void
+  checking: boolean
   busy: boolean
   onToggle: (enabled: boolean) => void
   onUninstall: () => void
@@ -316,6 +356,15 @@ function PluginCard({ state, busy, onToggle, onUninstall, onRetryScan, onDetails
           )}
         </div>
         </div>
+        {incompatibleVersion && <p className="mt-3 text-xs text-ink-muted">新版 {incompatibleVersion} 与当前 Core 或平台不兼容，已保留 {state.manifest.version}。</p>}
+        {update && <section className="mt-3 space-y-1.5 rounded-lg border border-brand-500/25 bg-brand-500/5 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="break-all text-xs font-medium text-brand-400">{state.manifest.version} → {update.entry?.version}</span>
+            <button type="button" className="app-button app-button-primary" disabled={busy || checking} onClick={() => onReview(update)}>查看并更新</button>
+          </div>
+          {publisherChange(update, state) && <p className="text-xs text-[var(--app-danger)]">需核对新发布者公钥</p>}
+          <p className="line-clamp-2 break-words text-xs leading-5 text-ink-muted">{releaseNotesPreview(update.entry?.releaseNotes, 128) || '暂无更新说明'}</p>
+        </section>}
         <div className="mt-4 flex items-center justify-end gap-3 border-t border-glass-line pt-3">
           <button type="button" className="app-button app-button-quiet mr-auto" onClick={onDetails}><Info className="h-3.5 w-3.5" aria-hidden />详情</button>
           <ToggleSwitch

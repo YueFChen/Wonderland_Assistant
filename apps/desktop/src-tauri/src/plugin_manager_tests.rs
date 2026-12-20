@@ -1,5 +1,80 @@
 use super::*;
 
+#[cfg(windows)]
+#[test]
+fn preferences_replace_retries_transient_windows_locks_and_reports_persistent_errors() {
+    use std::io::Error;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DISK_FULL, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    let mut transient = [
+        ERROR_ACCESS_DENIED,
+        ERROR_SHARING_VIOLATION,
+        ERROR_LOCK_VIOLATION,
+    ]
+    .into_iter();
+    retry_preferences_replace(|| match transient.next() {
+        Some(code) => Err(Error::from_raw_os_error(code as i32)),
+        None => Ok(()),
+    })
+    .unwrap();
+    for (code, expected) in [(ERROR_ACCESS_DENIED, 5), (ERROR_DISK_FULL, 1)] {
+        let mut attempts = 0;
+        let error = retry_preferences_replace(|| {
+            attempts += 1;
+            Err(Error::from_raw_os_error(code as i32))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(code as i32));
+        assert_eq!(attempts, expected);
+    }
+}
+
+#[test]
+fn publisher_approval_only_matches_the_reviewed_transition() {
+    let mut preferences = Preferences::default();
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let pair = PublisherChangeApproval {
+        previous_public_key: old.clone(),
+        new_public_key: new.clone(),
+    };
+    let review = PublisherReview {
+        key: &new,
+        approval: Some(&pair),
+    };
+    let automatic = PublisherReview {
+        key: &new,
+        approval: None,
+    };
+    assert!(automatic.check(&preferences, "editor").is_ok());
+    assert!(review.check(&preferences, "editor").is_err());
+    preferences.publisher_identities["editor"] = json!(old);
+    assert_eq!(
+        automatic.check(&preferences, "editor").unwrap_err().code,
+        "PUBLISHER_IDENTITY_CONFLICT"
+    );
+    review.check(&preferences, "editor").unwrap();
+    assert!(
+        PublisherReview {
+            key: &"c".repeat(64),
+            approval: Some(&pair)
+        }
+        .check(&preferences, "editor")
+        .is_err()
+    );
+    preferences.publisher_identities["editor"] = json!("c".repeat(64));
+    assert!(review.check(&preferences, "editor").is_err());
+    preferences.publisher_identities["editor"] = json!(new);
+    assert!(review.check(&preferences, "editor").is_err());
+    automatic.check(&preferences, "editor").unwrap();
+    preferences.publisher_identities["editor"] = json!(false);
+    assert_eq!(
+        review.check(&preferences, "editor").unwrap_err().code,
+        "PUBLISHER_IDENTITY_UNAVAILABLE"
+    );
+}
+
 #[test]
 fn uninstall_clears_only_the_selected_plugin_preferences() {
     let mut preferences = Preferences::default();

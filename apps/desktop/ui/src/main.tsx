@@ -6,6 +6,7 @@ import { router } from './router'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { NotificationProvider } from './components/Notifications'
 import { CoreUpdateProvider } from './components/CoreUpdateProvider'
+import { PluginUpdateProvider } from './components/PluginUpdateProvider'
 import { CloseBehaviorProvider } from './components/CloseBehaviorProvider'
 import './styles/index.css'
 
@@ -20,7 +21,9 @@ createRoot(container).render(
       <NotificationProvider>
         <CoreUpdateProvider>
           <CloseBehaviorProvider>
-            <RouterProvider router={router} />
+            <PluginUpdateProvider>
+              <RouterProvider router={router} />
+            </PluginUpdateProvider>
           </CloseBehaviorProvider>
         </CoreUpdateProvider>
       </NotificationProvider>

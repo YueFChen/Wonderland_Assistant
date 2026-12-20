@@ -10,6 +10,13 @@ test('notification excerpts remove common Markdown formatting and preserve meani
   assert.equal(releaseNotesPreview('| 模块 | 改进 |\n| --- | --- |\n| 网络 | 修复认证 |'), '模块 · 改进 网络 · 修复认证')
 })
 
+test('excerpts preserve version constraints, usage examples and Markdown links', () => {
+  assert.equal(releaseNotesPreview('支持 1 < x < 5；x > 5 需升级'), '支持 1 < x < 5；x > 5 需升级')
+  assert.equal(releaseNotesPreview('<b>使用</b> `wla <command>`'), '使用 wla <command>')
+  assert.equal(releaseNotesPreview('详见 <https://example.com/docs>'), '详见 https://example.com/docs')
+  assert.equal(releaseNotesPreview('[Core](https://example.com/foo_(bar))。'), 'Core。')
+})
+
 test('excerpts never split emoji and indicate truncation only when necessary', () => {
   assert.equal(releaseNotesPreview('新增🚀功能', 3), '新增🚀…')
   assert.equal(releaseNotesPreview('新增🚀', 3), '新增🚀')

@@ -31,6 +31,7 @@ export interface PluginCatalogEntry {
   author: string
   sourceUrl: string
   version: string
+  releaseNotes?: string | null
   releaseNotesUrl: string | null
   downloadUrl: string
   sha256: string
@@ -78,6 +79,7 @@ export interface PluginCatalogSnapshot {
     entry: PluginCatalogEntry | null
     compatible: boolean
     installedVersion: string | null
+    recordedPublisherKey?: string | null
     installable: boolean
     action?: 'install' | 'update' | 'repair' | 'rollback' | 'unavailable'
     stale: boolean
@@ -86,6 +88,7 @@ export interface PluginCatalogSnapshot {
 }
 
 export type CatalogInstallMode = 'update' | 'repair' | 'rollback'
+export interface PublisherChange { previousPublicKey: string; newPublicKey: string }
 export interface RetainedPluginData { id: string; dataDirectory: string; hasData: boolean; hasSecrets: boolean; hasPublisherIdentity: boolean; hasLifecycle?: boolean }
 
 export interface PluginUiLaunchInfo {
@@ -100,13 +103,13 @@ export const pluginApi = {
   retryScan: (pluginId: string) =>
     invoke<PluginRuntimeState[]>('plugins_retry_scan', { pluginId }),
   retryRuntime: (pluginId: string) => invoke<PluginRuntimeState[]>('plugins_retry_runtime', { pluginId }),
-  catalog: () => invoke<PluginCatalogSnapshot>('plugins_catalog_list'),
+  catalog: (installedOnly = false) => invoke<PluginCatalogSnapshot>('plugins_catalog_list', { installedOnly }),
   distributionSettings: () => invoke<DistributionSettingsView>('plugins_distribution_settings'),
   configureDistribution: (request: DistributionConfigureRequest) =>
     invoke<DistributionSettingsView>('plugins_distribution_configure', { request }),
-  installCatalog: (pluginId: string, version: string, expectedSha256: string, approvedSourceChange: boolean, mode: CatalogInstallMode = 'update', operationId?: string, expectedSourceUrl?: string) =>
+  installCatalog: (pluginId: string, version: string, expectedSha256: string, approvedSourceChange: boolean, mode: CatalogInstallMode = 'update', operationId?: string, expectedSourceUrl?: string, approvedPublisherChange?: PublisherChange) =>
     invoke<PluginRuntimeState[]>('plugins_catalog_install', {
-      request: { pluginId, version, expectedSha256, approvedSourceChange, mode, operationId, expectedSourceUrl },
+      request: { pluginId, version, expectedSha256, approvedSourceChange, mode, operationId, expectedSourceUrl, approvedPublisherChange },
     }),
   cancelCatalogInstall: (operationId: string) => invoke<boolean>('plugins_catalog_cancel', { operationId }),
   retainedData: () => invoke<RetainedPluginData[]>('plugins_retained_data'),

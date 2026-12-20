@@ -242,6 +242,9 @@ impl DistributionClient {
         progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
     ) -> Result<Vec<u8>, DistributionHttpError> {
         let mut request = self.client.get(url);
+        if url.ends_with("/update") {
+            request = request.header("X-WLA-Release-Notes", "1");
+        }
         if let Some(code) = code {
             let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {code}"))
                 .map_err(|_| error("INVALID_REQUEST"))?;
@@ -426,6 +429,11 @@ mod tests {
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /v1/catalog HTTP/1.1"));
         assert!(
+            !request
+                .to_ascii_lowercase()
+                .contains("x-wla-release-notes:")
+        );
+        assert!(
             request
                 .to_ascii_lowercase()
                 .contains("authorization: bearer test-code-never-redirected")
@@ -459,7 +467,12 @@ mod tests {
             client.update("hidden", None).await.unwrap_err().code,
             "NOT_AVAILABLE"
         );
-        task.join().unwrap();
+        assert!(
+            task.join()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("x-wla-release-notes: 1")
+        );
     }
 
     #[tokio::test]

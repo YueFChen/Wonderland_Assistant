@@ -160,3 +160,59 @@ test('a known expiry observed after catalog reading removes restricted introduct
   assert.equal(store.getSnapshot().catalog?.credentialState, 'expired')
   assert.deepEqual(store.getSnapshot().catalog?.plugins, [])
 })
+
+test('a late installed-only result cannot replace the entire directory', async () => {
+  const slow = deferred<PluginCatalogSnapshot>()
+  const store = createDistributionCatalogState({
+    settings: async () => settings,
+    catalog: async installedOnly => installedOnly ? slow.promise : catalog('all'),
+    configure: async () => settings,
+  })
+  const pending = store.refresh(true)
+  await flush()
+  await store.refresh(false)
+  slow.resolve(catalog('subset'))
+  await pending
+  assert.equal(store.getSnapshot().installedOnly, false)
+  assert.equal(store.getSnapshot().catalog?.plugins[0].registration.id, 'all')
+})
+
+test('credential expiry clears restricted notes and candidates even without another catalog read', async () => {
+  const expires = Date.now() + 60_000
+  const snapshot = catalog('restricted')
+  snapshot.plugins[0].entry!.releaseNotes = 'private summary'
+  const visible = catalog('public').plugins[0]
+  visible.registration.visibility = 'public'
+  snapshot.plugins.push(visible)
+  const store = createDistributionCatalogState({
+    settings: async () => ({ ...settings, expiresAt: new Date(expires).toISOString() }),
+    catalog: async () => snapshot,
+    configure: async () => settings,
+  })
+  await store.refresh()
+  store.expire(expires - 1)
+  assert.equal(store.getSnapshot().catalog?.plugins.length, 2)
+  store.expire(expires)
+  assert.equal(store.getSnapshot().settings?.credentialState, 'expired')
+  assert.deepEqual(store.getSnapshot().catalog?.plugins, [visible])
+  assert.equal(JSON.stringify(store.getSnapshot()).includes('private summary'), false)
+})
+
+test('rate limits apply across manual and background reads until the source changes', async () => {
+  const requests: boolean[] = []
+  const store = createDistributionCatalogState({
+    settings: async () => settings,
+    catalog: async installedOnly => {
+      requests.push(installedOnly)
+      return { ...catalog(), status: 'rate_limited', retryAfterSeconds: 30 }
+    },
+    configure: async () => settings,
+  })
+  await store.refresh(true)
+  await store.refresh()
+  await store.refresh(true)
+  assert.deepEqual(requests, [true])
+  store.reset()
+  await store.refresh()
+  assert.deepEqual(requests, [true, false])
+})
