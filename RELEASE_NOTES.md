@@ -23,3 +23,5 @@
 ## 安装与升级
 
 适用于 Windows x64。升级前请保存工作并结束文件传输。由 0.2.2 或更早版本发起更新时，旧版仍使用原有升级检查，常驻插件可能需要手动暂停。若旧版仍提示插件忙碌，请完全退出 Core（包括托盘），下载与原安装类型一致的 EXE 或 MSI 手动安装。新版的自动暂停机制用于后续升级，且需要插件配合。
+
+[本版应用源码](https://github.com/YueFChen/Wonderland_Assistant/commit/bc8bf96fb3d50df9cf4b7663fe99dc7e0565144b) · [完整构建提交](https://github.com/YueFChen/Wonderland_Assistant/tree/v0.2.3)
