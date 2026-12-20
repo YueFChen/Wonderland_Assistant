@@ -188,6 +188,20 @@ pub struct PluginUi {
     pub bridge_compatibility: ProtocolCompatibility,
     pub integrations: Vec<String>,
     pub contributions: Vec<PluginUiContribution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<PluginUiOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "bindings", ts(rename_all = "camelCase"))]
+pub struct PluginUiOverride {
+    pub plugin_id: String,
+    pub contribution_id: String,
+    pub min_version: String,
+    pub max_version_exclusive: String,
+    pub methods: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +361,9 @@ pub struct PluginScanDiagnostic {
 #[cfg_attr(feature = "bindings", ts(rename_all = "camelCase"))]
 pub struct PluginRuntimeState {
     pub manifest: PluginManifest,
+    /// SHA-256 of the verified checksums.json bytes, absent on unchecked development packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_digest: Option<String>,
     #[serde(default)]
     pub signature: PluginSignatureState,
     pub installation: InstallationState,

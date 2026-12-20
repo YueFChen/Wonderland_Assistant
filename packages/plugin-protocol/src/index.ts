@@ -41,7 +41,8 @@ expiresAt?: string, };
 export type HostCompatibility = { minCoreVersion: string, maxCoreVersionExclusive: string, protocol: ProtocolCompatibility, };
 export type ProtocolCompatibility = { minVersion: string, maxVersionExclusive: string, };
 export type PluginPlatform = { os: string, architecture: string, abi: string, };
-export type PluginUi = { entry: string, bridgeCompatibility: ProtocolCompatibility, integrations: Array<string>, contributions: Array<PluginUiContribution>, };
+export type PluginUi = { entry: string, bridgeCompatibility: ProtocolCompatibility, integrations: Array<string>, contributions: Array<PluginUiContribution>, overrides?: Array<PluginUiOverride>, };
+export type PluginUiOverride = { pluginId: string, contributionId: string, minVersion: string, maxVersionExclusive: string, methods: Array<string>, };
 export type PluginUiContribution = { id: string, kind: PluginUiContributionKind, title: string,
 /**
  * A legacy built-in icon key or a local package asset such as `asset:ui/icons/logo.svg`.
@@ -79,7 +80,11 @@ occurredAt: string, };
 export type PluginInstallSource = { kind: string, origin: string, author: string | null, };
 export type PluginSignatureState = { state: string, publicKey: string | null, expectedPublicKey: string | null, };
 export type PluginScanDiagnostic = { coreVersion: string, code: string, phase: string, message: string, retryAttempt: number, retryLimit: number, retrying: boolean, retryable: boolean, };
-export type PluginRuntimeState = { manifest: PluginManifest, signature: PluginSignatureState, installation: InstallationState, scanDiagnostic?: PluginScanDiagnostic | null, enabled: boolean, runtime: RuntimeState, lastError: PluginFailure | null, installationSource: PluginInstallSource | null, dependencyIssues?: Array<string>,
+export type PluginRuntimeState = { manifest: PluginManifest,
+/**
+ * SHA-256 of the verified checksums.json bytes, absent on unchecked development packages.
+ */
+packageDigest?: string | null, signature: PluginSignatureState, installation: InstallationState, scanDiagnostic?: PluginScanDiagnostic | null, enabled: boolean, runtime: RuntimeState, lastError: PluginFailure | null, installationSource: PluginInstallSource | null, dependencyIssues?: Array<string>,
 /**
  * Expected per-plugin persistent data directory managed by Core.
  */

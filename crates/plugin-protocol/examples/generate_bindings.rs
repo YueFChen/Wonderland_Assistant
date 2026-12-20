@@ -42,6 +42,7 @@ fn main() {
         ProtocolCompatibility,
         PluginPlatform,
         PluginUi,
+        PluginUiOverride,
         PluginUiContribution,
         PluginUiContributionKind,
         PluginUiCommand,

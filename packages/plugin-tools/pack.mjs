@@ -3,6 +3,7 @@ import {deflateRawSync} from 'node:zlib'
 import {createHash,randomUUID} from 'node:crypto'
 import path from 'node:path'
 import {seedFor} from './vault.mjs'
+import {validateUiIntegrations} from './verification.mjs'
 import {signChecksums,verifySignature,fail} from './signing.mjs'
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 export async function packageFiles(directory,prefix=''){
@@ -37,6 +38,7 @@ export async function finishPackage({root,stage,archivePath,signing=process.argv
   if(!relative||relative.startsWith('..')||path.isAbsolute(relative))fail('INVALID_PACKAGE','Staging directory must be inside this plugin target directory.')
   if(!(await lstat(stage)).isDirectory()||(await lstat(stage)).isSymbolicLink())fail('INVALID_PACKAGE','Invalid staging directory.')
   const manifest=JSON.parse(await readFile(path.join(stage,'manifest.json'),'utf8'))
+  validateUiIntegrations(manifest.ui,manifest.id)
   for(const field of ['author','license']){
     const value=manifest[field]
     if(value!=null&&(typeof value!=='string'||!value.trim()||[...value].length>(field==='author'?120:256)||/[\x00-\x1f\x7f]/.test(value)))fail('INVALID_MANIFEST',`Invalid ${field} metadata.`)

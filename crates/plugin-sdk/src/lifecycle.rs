@@ -18,7 +18,23 @@ impl HostClient {
 
     /// Protect work that will outlive the current RPC. This does not persist a task.
     pub fn begin_activity(&self, label: &str) -> Result<ActivityGuard, PluginError> {
-        let result = self.call_core("core.lifecycle.activity.begin", json!({"label":label}))?;
+        self.register_activity("core.lifecycle.activity.begin", label)
+    }
+
+    /// Opt an idle listener into upgrade negotiation. The plugin must persist its
+    /// restore intent and handle the private prepare_upgrade/resume_upgrade RPCs.
+    /// Serialize both by sessionId, refuse while busy, close admission before
+    /// releasing the guard, and re-register on resume without changing user settings.
+    /// Older hosts continue to protect this as an ordinary, blocking activity.
+    pub fn begin_pausable_activity(&self, label: &str) -> Result<ActivityGuard, PluginError> {
+        match self.register_activity("core.lifecycle.activity.begin_pausable", label) {
+            Err(error) if error.code == "METHOD_NOT_FOUND" => self.begin_activity(label),
+            result => result,
+        }
+    }
+
+    fn register_activity(&self, method: &str, label: &str) -> Result<ActivityGuard, PluginError> {
+        let result = self.call_core(method, json!({"label":label}))?;
         let handle: ActivityHandle = serde_json::from_value(result).map_err(|_| {
             PluginError::new(
                 "INVALID_RESPONSE",

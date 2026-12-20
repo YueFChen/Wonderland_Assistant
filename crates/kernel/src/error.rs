@@ -29,6 +29,7 @@ pub enum KernelError {
     /// 与 [`Self::InvalidResponse`] 的区别：后者指**官方接口**返回的结构不符合预期。
     LocalData(String),
     Busy,
+    UpgradeBlocked(String),
     /// 内核未完成初始化。
     NotInitialized,
     /// 网络或接口错误。
@@ -53,6 +54,7 @@ impl KernelError {
             Self::Settings(_) => "settings",
             Self::LocalData(_) => "local_data",
             Self::Busy => "busy",
+            Self::UpgradeBlocked(_) => "upgrade_blocked",
             Self::NotInitialized => "not_initialized",
             Self::Transport(_) => "transport",
             Self::Other(_) => "other",
@@ -67,7 +69,9 @@ impl KernelError {
             Self::Archive(detail) | Self::Settings(detail) | Self::LocalData(detail) => {
                 Some(detail.clone())
             }
-            Self::Transport(detail) | Self::Other(detail) => Some(detail.clone()),
+            Self::Transport(detail) | Self::Other(detail) | Self::UpgradeBlocked(detail) => {
+                Some(detail.clone())
+            }
             _ => None,
         }
     }
@@ -96,7 +100,7 @@ impl fmt::Display for KernelError {
             Self::Busy => write!(f, "已有操作正在进行"),
             Self::NotInitialized => write!(f, "内核尚未完成初始化"),
             Self::Transport(detail) => write!(f, "网络请求失败：{detail}"),
-            Self::Other(detail) => write!(f, "{detail}"),
+            Self::Other(detail) | Self::UpgradeBlocked(detail) => write!(f, "{detail}"),
         }
     }
 }

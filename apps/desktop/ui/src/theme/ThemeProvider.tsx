@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import type { BackgroundAsset, ThemeMode, ThemeSettings, ThemeState } from '@wonderland/core-bindings'
@@ -17,11 +18,18 @@ import { themeApi } from './api'
 import { paletteFromColor, paletteFromImage, type AutoPalette } from './autoPalette'
 import { useBackgroundContrast } from './useBackgroundContrast'
 import { t } from '../i18n'
+import { providerStore } from './providerStore'
+import { ThemeControls } from './ThemeControls'
+import { usePlugins } from '../plugins/api'
+import { isWebClient } from '../core/transport'
 
 /** Resolved light or dark theme. */
 export type ResolvedTheme = 'light' | 'dark'
 
 interface ThemeContextValue {
+  safeMode: boolean
+  provider: ReturnType<typeof providerStore.getSnapshot>['active']
+  restoreBuiltIn: () => void
   settings: ThemeSettings
   resolved: ResolvedTheme
   componentVariables: HostTheme['variables']
@@ -69,7 +77,14 @@ const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'imag
 const MAX_BACKGROUND_BYTES = 20 * 1024 * 1024
 
 /** Applies the selected theme and manages the background library cache. */
-export function ThemeProvider({ children }: { children: ReactNode }) {
+export function ThemeProvider({ children, safeMode = false }: { children: ReactNode; safeMode?: boolean }) {
+  const { states, error } = usePlugins()
+  const providerState = useSyncExternalStore(providerStore.subscribe, providerStore.getSnapshot)
+  const provider = safeMode ? null : providerState.preview ?? providerState.active
+  const preset = provider?.preset
+  useLayoutEffect(() => {
+    if (!isWebClient && !safeMode) providerStore.sync(states, Boolean(error))
+  }, [states, error, safeMode])
   const [effectsEnabled, updateEffectsEnabled] = useState(() => {
     try { return localStorage.getItem(EFFECTS_CACHE_KEY) !== 'off' } catch { return true }
   })
@@ -77,7 +92,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     updateEffectsEnabled(enabled)
     try { localStorage.setItem(EFFECTS_CACHE_KEY, enabled ? 'standard' : 'off') } catch { /* Device preference can remain in memory. */ }
   }, [])
-  useUiEffects(effectsEnabled)
+  const motion = effectsEnabled && preset?.effects !== false
+  useUiEffects(motion)
   const appliedBackgroundVariables = useRef<string[]>([])
   const [state, setState] = useState<ThemeState>(() => ({ settings: { ...INITIAL, mode: cachedMode() }, background_url: null }))
   const [backgrounds, setBackgrounds] = useState<BackgroundAsset[]>([])
@@ -125,7 +141,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       : 'none'
   const activeCustomPalette = customPalette?.sourceKey === customSourceKey ? customPalette : null
   // Keep the previous palette while the next background is decoding, avoiding a dark flash.
-  const effectivePalette = settings.mode === 'custom' ? activeCustomPalette ?? customPalette : null
+  const effectivePalette = preset ?? (settings.mode === 'custom' ? activeCustomPalette ?? customPalette : null)
 
   useEffect(() => {
     if (settings.mode !== 'custom') {
@@ -152,18 +168,20 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     ))
   }, [settings.mode, customSourceKey, backgroundUrl, settings.background_opacity, systemDark])
 
-  const resolved: ResolvedTheme =
+  const resolved: ResolvedTheme = preset?.mode ?? (
     settings.mode === 'light'
       ? 'light'
       : settings.mode === 'system' && !systemDark
         ? 'light'
         : settings.mode === 'custom'
           ? effectivePalette?.mode ?? (systemDark ? 'dark' : 'light')
-          : 'dark'
+          : 'dark')
 
   useLayoutEffect(() => {
     const root = document.documentElement
     root.dataset.theme = resolved
+    if (provider) root.dataset.themeProvider = provider.id
+    else delete root.dataset.themeProvider
     root.style.setProperty(
       '--app-background-opacity',
       String(Math.min(100, Math.max(0, settings.background_opacity)) / 100),
@@ -179,14 +197,15 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       }
     }
     return () => {
+      delete root.dataset.themeProvider
       for (const property of appliedBackgroundVariables.current) root.style.removeProperty(property)
       appliedBackgroundVariables.current = []
     }
-  }, [resolved, settings.background_opacity, effectivePalette])
+  }, [resolved, settings.background_opacity, effectivePalette, provider])
 
   useBackgroundContrast({
-    imageUrl: ready && settings.mode === 'custom' && settings.background?.kind === 'image' ? backgroundUrl : null,
-    color: ready && settings.mode === 'custom' && settings.background?.kind === 'color' ? settings.background.hex : null,
+    imageUrl: !preset && ready && settings.mode === 'custom' && settings.background?.kind === 'image' ? backgroundUrl : null,
+    color: !preset && ready && settings.mode === 'custom' && settings.background?.kind === 'color' ? settings.background.hex : null,
     opacity: settings.background_opacity / 100,
     pageColor: effectivePalette?.variables['--app-page'],
   })
@@ -223,6 +242,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const setTheme = useCallback(async (next: ThemeSettings) => {
     const saved = await themeApi.set(next)
+    providerStore.reset()
     setState(saved)
     cacheMode(saved.settings.mode)
   }, [])
@@ -231,6 +251,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     async (file: File) => {
       const { dataUrl, name } = await readImage(file)
       const saved = await themeApi.addBackground(dataUrl, name)
+      providerStore.reset()
       setState(saved)
       cacheMode(saved.settings.mode)
       await refreshBackgrounds()
@@ -240,6 +261,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const selectBackground = useCallback(async (id: string) => {
     const saved = await themeApi.selectBackground(id)
+    providerStore.reset()
     setState(saved)
     cacheMode(saved.settings.mode)
   }, [])
@@ -259,6 +281,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(
     () => ({
+      safeMode,
+      provider,
+      restoreBuiltIn: providerStore.reset,
       settings,
       resolved,
       componentVariables,
@@ -275,6 +300,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       removeBackground,
     }),
     [
+      safeMode,
+      provider,
       settings,
       resolved,
       componentVariables,
@@ -292,7 +319,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     ],
   )
 
-  return <ThemeContext.Provider value={value}>{ready ? children : null}</ThemeContext.Provider>
+  return <ThemeContext.Provider value={value}>
+    {ready ? children : null}
+    {!isWebClient && !safeMode && <ThemeControls state={providerState} />}
+  </ThemeContext.Provider>
 }
 
 export function useTheme(): ThemeContextValue {

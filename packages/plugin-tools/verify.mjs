@@ -3,6 +3,7 @@ import path from 'node:path'
 import {pathToFileURL} from 'node:url'
 import {readArchive,sha256} from './archive.mjs'
 import {verifySignature,fail} from './signing.mjs'
+import {validateUiIntegrations} from './verification.mjs'
 
 export function inspectArtifact(bytes,{requireSignature=false,expectedPublicKey}={}){
  const files=readArchive(bytes)
@@ -15,6 +16,7 @@ export function inspectArtifact(bytes,{requireSignature=false,expectedPublicKey}
  if(requireSignature&&!signature)fail('PACKAGE_SIGNATURE_REQUIRED','A complete signed package is required.')
  if(expectedPublicKey&&signature?.publicKey!==expectedPublicKey)fail('PUBLISHER_IDENTITY_CHANGED','Original publisher key differs.')
  if(requireSignature&&(typeof manifest.author!=='string'||!manifest.author.trim()))fail('AUTHOR_REQUIRED','Formal packages require an author.')
+ validateUiIntegrations(manifest.ui,manifest.id)
  return{manifest,signature,sha256:sha256(bytes),sizeBytes:bytes.length}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){

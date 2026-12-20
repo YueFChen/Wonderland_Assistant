@@ -41,6 +41,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
   const [progress, setProgress] = useState<number | null>(null)
   const [message, setMessage] = useState('')
   const [promptFailure, setPromptFailure] = useState('')
+  const [blocked, setBlocked] = useState(false)
   const [promptOpen, setPromptOpen] = useState(false)
   const [hasUpdate, setHasUpdate] = useState(false)
   const startupCheckStarted = useRef(false)
@@ -55,6 +56,7 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       const next = await networkApi.updateCheck()
       if (requestGeneration !== generation.current) return null
       setUpdate(next)
+      setBlocked(false)
       setPromptFailure('')
       if (!next) {
         setHasUpdate(false)
@@ -101,17 +103,20 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
     setInstalling(true)
     setProgress(null)
     setPromptFailure('')
-    setMessage(t('settings.update.downloading'))
+    setBlocked(false)
+    setMessage(t('settings.update.preparing'))
     try {
       await networkApi.updateInstall(update.updateId)
       setMessage(t('settings.update.installing'))
       notify(t('settings.update.installing'), { tone: 'success', durationMs: 5000 })
       await relaunch()
     } catch (cause) {
-      const failure = t('settings.update.installFailed', { reason: errorText(cause) })
+      const busy = typeof cause === 'object' && cause !== null && 'code' in cause && cause.code === 'upgrade_blocked'
+      const failure = t(busy ? 'settings.update.blocked' : 'settings.update.installFailed', { reason: errorText(cause) })
+      setBlocked(busy)
       setMessage(failure)
       setPromptFailure(failure)
-      notify(failure, { tone: 'error', durationMs: 7000 })
+      if (!busy) notify(failure, { tone: 'error', durationMs: 7000 })
       setInstalling(false)
       setProgress(null)
       gate.current.endInstall()
@@ -150,8 +155,11 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
       if (!live) return
       if (event.finished) {
         setProgress(null)
-        setMessage(t('settings.update.installing'))
-      } else if (event.totalBytes && event.totalBytes > 0) {
+        setMessage(t('settings.update.verifying'))
+        return
+      }
+      setMessage(t('settings.update.downloading'))
+      if (event.totalBytes && event.totalBytes > 0) {
         setProgress(Math.min(100, Math.round(event.downloadedBytes * 100 / event.totalBytes)))
       } else {
         setProgress(null)
@@ -224,6 +232,8 @@ export function CoreUpdateProvider({ children }: { children: ReactNode }) {
           currentVersion={version}
           checking={checking}
           installing={installing}
+          status={message}
+          blocked={blocked}
           progress={progress}
           failure={promptFailure}
           onInstall={() => void installUpdate()}
@@ -246,6 +256,8 @@ export function CoreUpdateDialog({
   currentVersion,
   checking,
   installing,
+  status,
+  blocked,
   progress,
   failure,
   onInstall,
@@ -256,6 +268,8 @@ export function CoreUpdateDialog({
   currentVersion: string
   checking: boolean
   installing: boolean
+  status: string
+  blocked: boolean
   progress: number | null
   failure: string
   onInstall: () => void
@@ -265,14 +279,14 @@ export function CoreUpdateDialog({
   const published = releaseDateLabel(update.date)
   const body = update.body?.trim()
   return <Dialog open title={t('update.prompt.title')} closeLabel={t('common.close')} size="lg" dismissible={!installing} onClose={onLater} footer={<>
-    {failure && <p role="alert" className="app-dialog-notice w-full" data-tone="danger">{failure}</p>}
+    {failure && <p role="alert" className="app-dialog-notice max-h-32 w-full overflow-auto whitespace-pre-line break-words" data-tone={blocked ? 'warning' : 'danger'}>{failure}</p>}
     {installing && <div className="w-full" role="status">
-      <p className="text-xs text-ink-muted">{progress === null ? t('settings.update.downloading') : t('settings.update.progress', { progress })}</p>
-      <div className="app-progress mt-2" role="progressbar" aria-label={t('settings.update.downloading')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress ?? undefined} aria-busy={progress === null}><span style={progress === null ? undefined : { width: `${progress}%` }} /></div>
+      <p className="text-xs text-ink-muted">{progress === null ? status : t('settings.update.progress', { progress })}</p>
+      <div className="app-progress mt-2" role="progressbar" aria-label={status} aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress ?? undefined} aria-busy={progress === null}><span style={progress === null ? undefined : { width: `${progress}%` }} /></div>
     </div>}
     <DialogButton className="mr-auto" variant="quiet" disabled={installing} onClick={onIgnore}>{t('update.prompt.ignore')}</DialogButton>
     <DialogButton data-dialog-autofocus disabled={installing} onClick={onLater}>{t('update.prompt.later')}</DialogButton>
-    <DialogButton variant="primary" disabled={checking || installing} onClick={onInstall}><Download className="h-3.5 w-3.5" aria-hidden />{t('update.prompt.install')}</DialogButton>
+    <DialogButton variant="primary" disabled={checking || installing} onClick={onInstall}><Download className="h-3.5 w-3.5" aria-hidden />{t(blocked ? 'settings.update.retry' : 'update.prompt.install')}</DialogButton>
   </>}>
     <p className="app-dialog-description">{t('update.prompt.versions', { current: currentVersion || '—', next: update.version })}</p>
     {published && <p className="mt-2 text-xs text-ink-faint"><time dateTime={update.date ?? undefined}>{t('settings.update.published', { date: published })}</time></p>}

@@ -9,6 +9,7 @@ import { PluginInstallPage } from './pages/PluginInstallPage'
 import { SettingsPage } from './pages/SettingsPage'
 import { WorkspacePage } from './pages/WorkspacePage'
 import { lastWorkPageToResume } from './startupMemory'
+import { safeUi } from './shell/safety'
 
 let startupResumePending = isInitialHomeRoute()
 
@@ -39,9 +40,10 @@ export const router = createHashRouter([
   },
 ])
 
-function restoreLastWorkPage() {
+async function restoreLastWorkPage() {
   if (!startupResumePending) return null
   startupResumePending = false
+  if (await safeUi) return null
   const path = lastWorkPageToResume()
   return path ? redirect(path) : null
 }

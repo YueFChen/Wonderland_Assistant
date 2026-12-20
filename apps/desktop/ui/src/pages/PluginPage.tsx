@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { listen, isWebClient } from '../core/transport'
 import { UI_BRIDGE_PROTOCOL as BRIDGE_PROTOCOL, UI_BRIDGE_VERSION, createRequestId } from '@wonderland/plugin-ui-sdk'
@@ -6,6 +6,7 @@ import { validatePluginUiBridgeMessage } from '../plugins/pluginUiBridgeValidati
 import { runUiPreferenceMethod } from '../plugins/uiPreferences'
 import { validateUiTimeout } from '../plugins/uiDeadline'
 import { PluginFrameSession } from '../plugins/pluginFrameSession'
+import { allowsExtension, extensionMethod, ExtensionCalls, ExtensionHeartbeat } from '../plugins/extensionBridge'
 import {
   completePluginUiCommand,
   queuedPluginUiCommands,
@@ -22,6 +23,10 @@ import { closeWorkspaceActivity, reduceWorkspaceLayout } from '../plugins/worksp
 import { PluginTabs } from '../components/PluginTabs'
 import { pluginTabId, pluginPanelId } from '../components/pluginTabIds'
 import { useTheme, type ResolvedTheme } from '../theme/ThemeProvider'
+import { cancelProviderPreview, requestProviderTheme } from '../theme/providerStore'
+import { canProvideTheme, parseProviderCall } from '../plugins/themeProviderBridge'
+import { ActivitySurface } from '../shell/ActivitySurface'
+import type { SurfaceExtension } from '../shell/surface'
 
 const MAX_CALLS_PER_SECOND = 30
 const PLUGIN_UI_EVENT = 'wonderland:plugin-ui-event'
@@ -237,21 +242,39 @@ function ContributionUnavailable({ contribution, onEnable, enabling, enableFailu
   )
 }
 
-export function PluginSurface({
-  contribution,
-  active,
-  resolvedTheme,
-  themeVariables,
-  surface,
-  onOpenView,
-}: {
+export interface PluginSurfaceProps {
   contribution: WorkspaceContribution
   active: boolean
   resolvedTheme: ResolvedTheme
   themeVariables?: Record<string, string>
   surface: 'activity' | 'view'
   onOpenView: (id: string | null) => void
-}) {
+}
+
+export interface RawPluginSurfaceProps extends PluginSurfaceProps {
+  extension?: SurfaceExtension
+}
+
+export function PluginSurface(props: PluginSurfaceProps) {
+  return <ActivitySurface {...props} />
+}
+
+export function RawPluginSurface(props: RawPluginSurfaceProps) {
+  const { state, id } = props.contribution
+  // Changing privileges or replacing the package always creates a new iframe and nonce.
+  const key = [id, state.manifest.version, state.packageDigest, state.lifecycle?.packageRevision, props.extension?.kind].join(':')
+  return <PluginFrame key={key} {...props} />
+}
+
+function PluginFrame({
+  contribution,
+  active,
+  resolvedTheme,
+  themeVariables,
+  surface,
+  onOpenView,
+  extension,
+}: RawPluginSurfaceProps) {
   const { state } = contribution
   const frame = useRef<HTMLIFrameElement>(null)
   const lastFrameWindow = useRef<Window | null>(null)
@@ -260,6 +283,11 @@ export function PluginSurface({
   const nonce = useRef(createRequestId())
   const activeCalls = useRef<number[]>([])
   const pendingCalls = useRef(new Map<string, string>())
+  const providerCalls = useRef(new Map<string, string>())
+  const extensionCalls = useRef(new ExtensionCalls())
+  const extensionFailed = useRef(false)
+  const extensionRef = useRef(extension)
+  const heartbeat = useRef(new ExtensionHeartbeat())
   const pendingCliCommands = useRef(new Map<string, CliPluginUiCommand>())
   const sentCliCommands = useRef(new Set<string>())
   const subscribedTopics = useRef(new Set<string>())
@@ -277,6 +305,44 @@ export function PluginSurface({
   const [frameGeneration, setFrameGeneration] = useState(0)
   const followsTheme = contribution.integrations.includes('theme.followHost')
   const providesSidebar = contribution.integrations.includes('workspace.sidebar')
+  const providerActive = !extension && canProvideTheme(contribution, surface, active, isWebClient) && !bridgeError && !loaderFailure
+  const extended = Boolean(extension)
+  const allowed = extension && allowsExtension(contribution, surface, extension.kind, isWebClient)
+  useLayoutEffect(() => { extensionRef.current = extension })
+  const failExtension = useCallback((reason: string) => {
+    if (!extensionRef.current || extensionFailed.current) return
+    extensionFailed.current = true
+    extensionCalls.current.clear()
+    extensionRef.current.onFailure(reason)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!extended) return
+    if (!allowed) failExtension('插件界面未获授权或不可用。')
+    else if (loaderFailure || bridgeError) failExtension(loaderFailure || bridgeError)
+  }, [extended, allowed, loaderFailure, bridgeError, failExtension])
+
+  useLayoutEffect(() => {
+    if (!extended || !active) return
+    const calls = extensionCalls.current
+    return () => {
+      calls.clear(true)
+      heartbeat.current.reset()
+    }
+  }, [extended, active])
+
+  useLayoutEffect(() => {
+    if (!providerActive) return
+    const cancel = () => cancelProviderPreview(state.manifest.id)
+    const onVisibility = () => { if (document.hidden) cancel() }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', cancel)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', cancel)
+      cancel()
+    }
+  }, [providerActive, state.manifest.id, frameGeneration, loadGeneration])
 
   useEffect(() => () => {
     if (backendRetryRequest.current) void pluginApi.cancel(state.manifest.id, backendRetryRequest.current).catch(() => undefined)
@@ -308,6 +374,33 @@ export function PluginSurface({
     }, '*')
   }, [contribution.contributionId, launchInfo, state.manifest.id])
 
+  useEffect(() => {
+    if (!allowed || !active || !ready || extensionFailed.current || extension?.kind !== 'shell' || !extension.snapshot) return
+    sendToPlugin({ type: 'host_context', context: { shell: extension.snapshot } })
+  }, [allowed, active, ready, extension?.kind, extension?.snapshot, sendToPlugin])
+
+  useEffect(() => {
+    if (!allowed || !active) return
+    if (!ready) {
+      // The iframe may never emit load, in which case the normal post-load deadline never starts.
+      const deadline = window.setTimeout(() => failExtension('插件界面加载超时。'), 15_000)
+      return () => window.clearTimeout(deadline)
+    }
+    const { reset } = heartbeat.current
+    document.addEventListener('visibilitychange', reset)
+    const timer = window.setInterval(() => {
+      if (extensionFailed.current) return
+      const action = heartbeat.current.tick(document.hidden)
+      if (action === 'failed') failExtension('插件界面未响应。')
+      if (action === 'ping') sendToPlugin({ type: 'ping' })
+    }, 2_000)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', reset)
+      reset()
+    }
+  }, [active, allowed, ready, failExtension, sendToPlugin])
+
   const deliverCliCommand = useCallback((command: CliPluginUiCommand) => {
     if (!active || !ready || sentCliCommands.current.has(command.requestId)) return
     sentCliCommands.current.add(command.requestId)
@@ -320,6 +413,7 @@ export function PluginSurface({
   }, [active, ready, sendToPlugin])
 
   useEffect(() => {
+    if (extended) return
     const receiveCommand = (event: Event) => {
       const command = (event as CustomEvent<CliPluginUiCommand>).detail
       if (!command || command.contributionId !== `${state.manifest.id}/${contribution.contributionId}` || !active) return
@@ -349,7 +443,7 @@ export function PluginSurface({
       window.removeEventListener('wonderland:cli-ui-command', receiveCommand)
       window.removeEventListener('wonderland:cli-ui-cancel', cancelCommand)
     }
-  }, [active, contribution.contributionId, deliverCliCommand, sendToPlugin, state.manifest.id])
+  }, [active, contribution.contributionId, deliverCliCommand, extended, sendToPlugin, state.manifest.id])
 
   useEffect(() => {
     if (!active || !ready) return
@@ -369,7 +463,7 @@ export function PluginSurface({
 
   useEffect(() => {
     const failure = bridgeError || loaderFailure
-    if (!failure) return
+    if (extended || !failure) return
     const ids = new Set([
       ...pendingCliCommands.current.keys(),
       ...queuedPluginUiCommands(`${state.manifest.id}/${contribution.contributionId}`).map((item) => item.requestId),
@@ -380,26 +474,31 @@ export function PluginSurface({
     }
     pendingCliCommands.current.clear()
     sentCliCommands.current.clear()
-  }, [bridgeError, contribution.contributionId, loaderFailure, sendToPlugin, state.manifest.id])
+  }, [bridgeError, contribution.contributionId, extended, loaderFailure, sendToPlugin, state.manifest.id])
 
   useEffect(() => {
+    if (extended && !allowed) return
     let live = true
     setLaunchInfo(null)
     setLoaderFailure('')
     setReady(false)
     const requestId = createRequestId()
-    void pluginApi.uiUrl(state.manifest.id, requestId, loadGeneration > 0)
+    void pluginApi.uiUrl(state.manifest.id, requestId, loadGeneration > 0, extension?.kind ? {
+      extensionKind: extension.kind, expectedVersion: state.manifest.version,
+      expectedRevision: state.lifecycle?.packageRevision ?? 0, expectedDigest: state.packageDigest ?? null,
+    } : undefined)
       .then((next) => { if (live) setLaunchInfo(next) })
       .catch((cause) => { if (live) setLoaderFailure(errorText(cause)) })
     return () => { live = false; void pluginApi.cancel(state.manifest.id, requestId).catch(() => undefined) }
-  }, [loadGeneration, state.manifest.id, state.manifest.version, state.lifecycle?.packageRevision])
+  }, [allowed, extended, extension?.kind, loadGeneration, state.manifest.id, state.manifest.version, state.lifecycle?.packageRevision, state.packageDigest])
 
   useEffect(() => () => {
     if (handshakeTimer.current !== null) window.clearTimeout(handshakeTimer.current)
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onMessage = (event: MessageEvent<unknown>) => {
+      if (extensionFailed.current) return
       const frameWindow = frame.current?.contentWindow
       if (!frameWindow || !frameSession.current.accepts(frameWindow) || event.source !== frameWindow || event.origin !== 'null') return
       const validation = validatePluginUiBridgeMessage(event.data, {
@@ -445,6 +544,7 @@ export function PluginSurface({
           setBridgeError(t('pluginPage.bridgeMismatch'))
           return
         }
+        const firstReady = negotiatedBridgeVersion.current === null
         negotiatedBridgeVersion.current = message.bridgeVersion
         if (handshakeTimer.current !== null) {
           window.clearTimeout(handshakeTimer.current)
@@ -452,8 +552,21 @@ export function PluginSurface({
         }
         setReady(true)
         setBridgeError('')
+        if (allowed && firstReady) extension?.onReady()
         sendToPlugin({ type: 'surface_lifecycle', state: active ? 'active' : 'inactive' })
         return
+      }
+      if (extension) {
+        if (!allowed || !negotiatedBridgeVersion.current) return
+        if (message.type === 'heartbeat') { heartbeat.current.reset(); return }
+        if (message.type === 'surface_error') { failExtension('插件界面发生运行错误。'); return }
+        if (message.type === 'cancel' && typeof message.requestId === 'string') {
+          extensionCalls.current.cancel(message.requestId)
+          return
+        }
+        // No CLI, sidebars, event bus or ordinary contribution calls on privileged frames.
+        if (message.type !== 'call' && !(message.type === 'subscribe' &&
+            (message.topic === 'host.theme' || message.topic === 'host.lifecycle'))) return
       }
       if (
         (message.type === 'command_result' || message.type === 'command_error')
@@ -522,6 +635,10 @@ export function PluginSurface({
         return
       }
       if (message.type === 'cancel' && typeof message.requestId === 'string') {
+        if (providerCalls.current.get(message.requestId) === nonce.current) {
+          cancelProviderPreview(state.manifest.id)
+          return
+        }
         if (pendingCalls.current.get(message.requestId) === nonce.current) {
           void pluginApi.cancel(state.manifest.id, message.requestId).catch(() => undefined)
         }
@@ -532,7 +649,7 @@ export function PluginSurface({
         sendToPlugin({ type: 'error', requestId: message.requestId, error: { code: 'INVALID_REQUEST', message: 'Invalid plugin call.' } })
         return
       }
-      if (pendingCalls.current.has(message.requestId)) {
+      if (pendingCalls.current.has(message.requestId) || providerCalls.current.has(message.requestId) || extensionCalls.current.has(message.requestId)) {
         sendToPlugin({ type: 'error', requestId: message.requestId, error: { code: 'INVALID_REQUEST', message: 'Request ID is already active in this surface.' } })
         return
       }
@@ -547,6 +664,44 @@ export function PluginSurface({
       try { timeoutMs = validateUiTimeout(message.timeoutMs) }
       catch {
         sendToPlugin({ type: 'error', requestId: message.requestId, error: { code: 'INVALID_INPUT', message: 'timeoutMs must be a positive safe integer.' } })
+        return
+      }
+      if (extension || extensionMethod('shell', message.method) || extensionMethod('override', message.method)) {
+        const requestId = message.requestId
+        if (!extension || !allowed || !active || !negotiatedBridgeVersion.current ||
+            frame.current?.closest('[hidden]') || !extensionMethod(extension.kind, message.method)) {
+          sendToPlugin({ type: 'error', requestId, error: { code: 'PERMISSION_DENIED', message: '当前界面无权执行此操作。' } })
+          return
+        }
+        const session = nonce.current
+        const current = () => nonce.current === session && frame.current?.contentWindow === frameWindow && !extensionFailed.current
+        void extensionCalls.current.run(extension, requestId, message.method, message.params ?? {}, timeoutMs,
+          result => { if (current()) sendToPlugin({ type: 'result', requestId, result }) },
+          cause => { if (current()) sendToPlugin({ type: 'error', requestId, error: toErrorValue(cause) }) })
+        return
+      }
+      if (message.method.startsWith('core.ui.theme.')) {
+        const requestId = message.requestId
+        if (!providerActive || !negotiatedBridgeVersion.current || document.hidden || frame.current?.closest('[hidden]')) {
+          sendToPlugin({ type: 'error', requestId, error: { code: 'PERMISSION_DENIED', message: '仅当前桌面主题插件主页面可以操作主题。' } })
+          return
+        }
+        let call
+        try { call = parseProviderCall(message.method, message.params ?? {}) }
+        catch (cause) {
+          sendToPlugin({ type: 'error', requestId, error: { code: 'INVALID_INPUT', message: errorText(cause) } })
+          return
+        }
+        const session = nonce.current
+        const current = () => nonce.current === session && frame.current?.contentWindow === frameWindow
+        providerCalls.current.set(requestId, session)
+        const owner = { id: state.manifest.id, version: state.manifest.version }
+        void requestProviderTheme(owner, call.action, call.preset)
+          .then(result => { if (current()) sendToPlugin({ type: 'result', requestId, result }) })
+          .catch(cause => {
+            if (current()) sendToPlugin({ type: 'error', requestId, error: { code: 'THEME_REQUEST_FAILED', message: errorText(cause) } })
+          })
+          .finally(() => { if (providerCalls.current.get(requestId) === session) providerCalls.current.delete(requestId) })
         return
       }
       if (message.method.startsWith('core.ui.preferences.')) {
@@ -572,7 +727,7 @@ export function PluginSurface({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [active, contribution.contributionId, followsTheme, launchInfo, onOpenView, providesSidebar, resolvedTheme, themeVariables, sendToPlugin, state.manifest.id])
+  }, [active, allowed, contribution.contributionId, extension, failExtension, followsTheme, launchInfo, onOpenView, providerActive, providesSidebar, resolvedTheme, themeVariables, sendToPlugin, state.manifest.id, state.manifest.version])
 
   useEffect(() => {
     if (!ready) return
@@ -586,6 +741,7 @@ export function PluginSurface({
   }, [followsTheme, ready, resolvedTheme, themeVariables, sendToPlugin])
 
   useEffect(() => {
+    if (extended) return
     let live = true
     let unlisten: (() => void) | undefined
     void listen<PluginEventPayload>('plugin:event', ({ payload }) => {
@@ -594,9 +750,10 @@ export function PluginSurface({
       }
     }).then((stop) => { if (live) unlisten = stop; else stop() })
     return () => { live = false; unlisten?.() }
-  }, [sendToPlugin, state.manifest.id])
+  }, [extended, sendToPlugin, state.manifest.id])
 
   useEffect(() => {
+    if (extended) return
     const onPluginUiEvent = (event: Event) => {
       const detail = (event as CustomEvent<{
         pluginId: string
@@ -617,9 +774,12 @@ export function PluginSurface({
     }
     window.addEventListener(PLUGIN_UI_EVENT, onPluginUiEvent)
     return () => window.removeEventListener(PLUGIN_UI_EVENT, onPluginUiEvent)
-  }, [contribution.contributionId, sendToPlugin, state.manifest.id])
+  }, [contribution.contributionId, extended, sendToPlugin, state.manifest.id])
 
   const initializeFrame = () => {
+    extensionCalls.current.clear()
+    if (providerActive && hasInitializedFrame.current) cancelProviderPreview(state.manifest.id)
+    providerCalls.current.clear()
     lastFrameWindow.current = frame.current?.contentWindow ?? null
     const firstDocument = frameSession.current.beginLoad(lastFrameWindow.current)
     for (const requestId of pendingCalls.current.keys()) {
@@ -667,12 +827,13 @@ export function PluginSurface({
         contributionId: contribution.contributionId,
         nonce: nonce.current,
         type: 'host_init',
-        context: { lifecycle: active ? 'active' : 'inactive', surface },
+        context: { lifecycle: active ? 'active' : 'inactive', surface: extension?.kind ?? surface },
       }, '*')
     }
   }
 
   const retryBackend = async () => {
+    if (extended) return
     const requestId = createRequestId()
     backendRetryRequest.current = requestId
     setBackendRetrying(true)
@@ -729,8 +890,8 @@ export function PluginSurface({
         ref={frame}
         key={frameGeneration}
         title={contribution.title}
-        src={surfaceUrl(url, surface, contribution.contributionId)}
-        sandbox="allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox"
+        src={surfaceUrl(url, extension?.kind ?? surface, contribution.contributionId)}
+        sandbox={extended ? 'allow-scripts' : 'allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox'}
         referrerPolicy="no-referrer"
         onLoad={initializeFrame}
         onError={() => {
@@ -744,7 +905,7 @@ export function PluginSurface({
   )
 }
 
-function surfaceUrl(source: string, surface: 'activity' | 'view', contributionId: string) {
+function surfaceUrl(source: string, surface: 'activity' | 'view' | 'shell' | 'override', contributionId: string) {
   const hashIndex = source.indexOf('#')
   const base = hashIndex < 0 ? source : source.slice(0, hashIndex)
   const hash = hashIndex < 0 ? '' : source.slice(hashIndex)

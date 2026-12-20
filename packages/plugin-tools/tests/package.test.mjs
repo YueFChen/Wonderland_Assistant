@@ -7,6 +7,7 @@ import {finishPackage} from '../pack.mjs'
 import {importKey,exportKey,restoreKey,identity} from '../vault.mjs'
 import {signChecksums,verifySignature,publicKey} from '../signing.mjs'
 import {inspectArtifact} from '../verify.mjs'
+import {validateUiIntegrations} from '../verification.mjs'
 
 async function fixture(t) {
  const root=await mkdtemp(path.join(os.tmpdir(),'wplug-author-'));t.after(()=>rm(root,{recursive:true,force:true}))
@@ -23,6 +24,53 @@ async function fixture(t) {
  await writeFile(path.join(stage,'contract.json'),await readFile(new URL('../../../tests/fixtures/direct-plugin/contract.json',import.meta.url)))
  return {root,stage,archivePath,manifest}
 }
+
+test('theme provider packaging accepts a primary activity and rejects unknown or duplicated integrations', async t => {
+ const options = await fixture(t)
+ const { stage, archivePath, manifest } = options
+ await mkdir(path.join(stage, 'ui'))
+ await writeFile(path.join(stage, 'ui/index.html'), 'theme')
+ const ui = { entry: 'ui/index.html', integrations: ['theme.followHost', 'theme.provider'],
+   bridgeCompatibility: { minVersion: '1.1.0', maxVersionExclusive: '2.0.0' },
+   contributions: [{ id: 'main', kind: 'activity', title: 'Theme', defaultOrder: 0 }] }
+ const pack = async changes => {
+   await writeFile(path.join(stage, 'manifest.json'), JSON.stringify({ ...manifest, ui: { ...ui, ...changes } }))
+   await finishPackage({ ...options, signing: 'none' })
+ }
+ await pack({})
+ assert.deepEqual(inspectArtifact(await readFile(archivePath)).manifest.ui, ui)
+ for (const changes of [{ integrations: ['theme.write'] }, { integrations: ['theme.provider', 'theme.provider'] },
+   { contributions: [] }, { contributions: [{ kind: 'view' }] }]) {
+   await assert.rejects(pack(changes), { code: 'INVALID_MANIFEST' })
+ }
+})
+
+test('shell and override manifests constrain target identities, version ranges and exposed methods', () => {
+ const target = { pluginId: 'editor', contributionId: 'main', minVersion: '1.0.0', maxVersionExclusive: '2.0.0', methods: ['file.open'] }
+ const ui = { integrations: ['ui.shell', 'ui.override'], contributions: [{ kind: 'activity' }], overrides: [target] }
+ const check = patch => validateUiIntegrations({ ...ui, ...patch }, 'shell')
+ const invalid = patch => assert.throws(() => check(patch), { code: 'INVALID_MANIFEST' })
+ check({})
+ check({ integrations: ['ui.shell'], overrides: [] })
+ check({ overrides: [target, { ...target, contributionId: 'preview' }] })
+ check({ overrides: [{ ...target, minVersion: '1.0.0-rc.2', maxVersionExclusive: '1.0.0-rc.10' }] })
+ check({ overrides: [{ ...target, minVersion: '1.0.0-rc.2', maxVersionExclusive: '1.0.0' }] })
+ invalid({ integrations: ['ui.shell'] })
+ invalid({ integrations: undefined })
+ invalid({ overrides: [] })
+ invalid({ overrides: [target, target] })
+ invalid({ overrides: Array.from({length: 33}, (_, i) => ({ ...target, contributionId: 'main' + i })) })
+ invalid({ contributions: [{ kind: 'view' }] })
+ invalid({ contributions: [{ kind: 'activity' }, { kind: 'activity' }] })
+ for (const changes of [
+   { pluginId:'shell' }, { pluginId:'core' }, { contributionId:'../x' }, { extra:true },
+   { minVersion:'v1.0.0' }, { minVersion:'01.0.0' }, { minVersion:'0.1.0-01' }, { minVersion:'2.0.0+build' },
+   { minVersion:'3.0.0' }, { maxVersionExclusive:'1.0.0-beta' }, { maxVersionExclusive:'18446744073709551616.0.0' },
+   { methods:[] }, { methods:['core.ui.shell.reset'] }, { methods:['file.open','file.open'] },
+   { methods:['a'.repeat(129)] }, { methods:['*'] }, { methods:['read..x'] },
+   { methods:Array.from({ length:65 }, (_, i) => 'read' + i) },
+ ]) invalid({ overrides:[{ ...target, ...changes }] })
+})
 
 test('Rust and Node share exact signature message bytes and format',async()=>{
  const {checksums,...expected}=JSON.parse(await readFile(new URL('../../../crates/plugin-signing/tests/vector.json',import.meta.url)))

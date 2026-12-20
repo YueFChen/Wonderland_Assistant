@@ -1,6 +1,6 @@
 # Core 发布
 
-Core 0.2.2 通过 Cloudflare 稳定渠道发布。GitHub Release 同步同版本的原始 NSIS／MSI 和 Tauri 签名，不重新构建已上线版本。维护插件独立发行，Core 不再以插件接入登记作为发布前置条件。
+Core 0.2.3 的本地测试包不作为在线更新使用。正式签名成品通过 Cloudflare 稳定渠道发布。GitHub Release 同步同版本的原始 NSIS／MSI 和 Tauri 签名，不重新构建已上线版本。维护插件独立发行，Core 不再以插件接入登记作为发布前置条件。
 
 ## 渠道与版本
 
@@ -33,7 +33,7 @@ Tauri 2 使用原始签名 NSIS／MSI，不启用旧 updater ZIP 提取。签名
 本地可在 Core 根目录预先准备相同成品，输出目录必须尚不存在：
 
 ```powershell
-pnpm --filter @wonderland/core-updates run prepare:github '<新交付目录的绝对路径>' YueFChen/Wonderland_Assistant v0.2.2
+pnpm --filter @wonderland/core-updates run prepare:github '<新交付目录的绝对路径>' YueFChen/Wonderland_Assistant v0.2.3
 ```
 
 同步既有成品不使用签名私钥或 Cloudflare 写入凭据。仍使用旧 GitHub 更新入口的 0.1.x 和早期 0.2.0 安装可通过 GitHub Release 首次迁移；安装后继续从 CF 检查与下载更新。

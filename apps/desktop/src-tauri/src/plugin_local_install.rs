@@ -589,7 +589,7 @@ fn run_batch(
     selected: BTreeSet<String>,
     cancel: Arc<AtomicBool>,
 ) -> Result<InstallBatchResult, PluginError> {
-    let _work = manager.admit_work()?;
+    let _work = manager.inner.begin_named_work(Some("正在安装本地插件包"))?;
     let _management = manager.inner.management.try_lock().map_err(|_| {
         plugin_error(
             "PLUGIN_BUSY",

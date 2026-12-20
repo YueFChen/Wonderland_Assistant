@@ -28,6 +28,7 @@ pub(crate) struct InspectedPlugin {
     pub manifest: PluginManifest,
     pub contract: Value,
     pub contract_sha256: String,
+    pub package_digest: Option<String>,
     pub compatible: bool,
     pub directory: PathBuf,
     pub signature_public_key: Option<String>,
@@ -156,7 +157,7 @@ pub(crate) fn inspect_directory(
         .map_err(|error| format!("contract.json is invalid: {error}"))?;
     validate_contract(&contract)?;
 
-    verify_package_checksums(directory, allow_missing_checksums)?;
+    let package_digest = verify_package_checksums(directory, allow_missing_checksums)?;
     let signature_public_key = directory_signature(directory)?;
     let contract_sha256 = digest_hex(&contract_bytes);
     Ok(InspectedPlugin {
@@ -164,6 +165,7 @@ pub(crate) fn inspect_directory(
         manifest,
         contract,
         contract_sha256,
+        package_digest,
         directory: directory.to_owned(),
         signature_public_key,
     })
@@ -838,11 +840,14 @@ pub(crate) fn signature_for_install_source(source: &Path) -> Result<Option<Strin
         .map(|verified| Some(verified.public_key))
 }
 
-fn verify_package_checksums(directory: &Path, allow_missing_checksums: bool) -> Result<(), String> {
+fn verify_package_checksums(
+    directory: &Path,
+    allow_missing_checksums: bool,
+) -> Result<Option<String>, String> {
     let checksums_path = directory.join("checksums.json");
     let checksums_exists = checksums_path.is_file();
     if !checksums_exists && allow_missing_checksums && !directory.join("signature.json").exists() {
-        return Ok(());
+        return Ok(None);
     }
     if !checksums_exists {
         return Err("Plugin package must include checksums.json.".to_owned());
@@ -887,7 +892,7 @@ fn verify_package_checksums(directory: &Path, allow_missing_checksums: bool) -> 
         }
     }
 
-    Ok(())
+    Ok(Some(digest_hex(&checksum_bytes)))
 }
 
 fn validate_tree(directory: &Path) -> Result<(), String> {
@@ -1093,7 +1098,13 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
         if ui.integrations.len() > 8 {
             return Err("Plugin requests too many UI integrations.".to_owned());
         }
-        let allowed_integrations = ["theme.followHost", "workspace.sidebar"];
+        let allowed_integrations = [
+            "theme.followHost",
+            "theme.provider",
+            "workspace.sidebar",
+            "ui.shell",
+            "ui.override",
+        ];
         let mut integrations = BTreeSet::new();
         for integration in &ui.integrations {
             if !allowed_integrations.contains(&integration.as_str())
@@ -1102,6 +1113,42 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
                 return Err(format!(
                     "Plugin requests an unknown or duplicate UI integration '{integration}'."
                 ));
+            }
+        }
+        if ui.integrations.iter().any(|id| id == "ui.override") == ui.overrides.is_empty() {
+            return Err("ui.override requires a nonempty ui.overrides list and vice versa.".into());
+        }
+        if ui.overrides.len() > 32 {
+            return Err("A plugin may override at most 32 UI contributions.".into());
+        }
+        let mut targets = BTreeSet::new();
+        for target in &ui.overrides {
+            if !valid_plugin_id(&target.plugin_id)
+                || target.plugin_id == manifest.id
+                || target.plugin_id == "core"
+                || !valid_plugin_id(&target.contribution_id)
+                || !targets.insert((&target.plugin_id, &target.contribution_id))
+            {
+                return Err("Invalid, reserved, self or duplicate UI override target.".into());
+            }
+            let min = Version::parse(&target.min_version)
+                .map_err(|_| "Invalid UI override minVersion.")?;
+            let max = Version::parse(&target.max_version_exclusive)
+                .map_err(|_| "Invalid UI override maxVersionExclusive.")?;
+            if !min.cmp_precedence(&max).is_lt() {
+                return Err("UI override version range must be nonempty.".into());
+            }
+            let mut methods = BTreeSet::new();
+            if target.methods.is_empty()
+                || target.methods.len() > 64
+                || target.methods.iter().any(|method| {
+                    method.len() > 128
+                        || !valid_method(method)
+                        || method.starts_with("core.")
+                        || !methods.insert(method)
+                })
+            {
+                return Err("A UI override must declare 1 to 64 unique non-Core methods.".into());
             }
         }
         if ui.contributions.is_empty() || ui.contributions.len() > 64 {
@@ -1847,6 +1894,108 @@ mod tests {
         assert!(valid_plugin_id("plugin_2"));
         assert!(!valid_plugin_id("Upper"));
         assert!(!valid_plugin_id("../plugin"));
+    }
+
+    #[test]
+    fn ui_override_manifest_limits_scope_and_keeps_legacy_packages_valid() {
+        let mut manifest: PluginManifest = serde_json::from_str(include_str!(
+            "../tests/fixtures/comment_collector_manifest.json"
+        ))
+        .unwrap();
+        let mut ui = manifest.ui.take().unwrap();
+        assert!(ui.overrides.is_empty());
+        assert!(
+            serde_json::to_value(&ui)
+                .unwrap()
+                .get("overrides")
+                .is_none()
+        );
+        let check = |ui: &wonderland_plugin_protocol::PluginUi| {
+            let mut candidate = manifest.clone();
+            candidate.ui = Some(ui.clone());
+            validate_manifest(&candidate)
+        };
+        ui.integrations.push("ui.shell".into());
+        check(&ui).unwrap();
+        ui.integrations.push("ui.override".into());
+        assert!(check(&ui).is_err());
+        let rule = serde_json::json!({
+            "pluginId":"target", "contributionId":"main", "minVersion":"1.2.3-alpha",
+            "maxVersionExclusive":"1.2.3", "methods":["read","task.submit"]
+        });
+        ui.overrides
+            .push(serde_json::from_value(rule.clone()).unwrap());
+        check(&ui).unwrap();
+        for (field, value) in [
+            ("pluginId", serde_json::json!(manifest.id)),
+            ("pluginId", serde_json::json!("core")),
+            ("pluginId", serde_json::json!("Invalid")),
+            ("contributionId", serde_json::json!("../main")),
+            ("minVersion", serde_json::json!("1.2")),
+            ("minVersion", serde_json::json!("1.2.3+build")),
+            ("maxVersionExclusive", serde_json::json!("1.2.2")),
+            ("methods", serde_json::json!([])),
+            ("methods", serde_json::json!(["bad..method"])),
+            (
+                "methods",
+                serde_json::json!(["core.lifecycle.activity.end"]),
+            ),
+            ("methods", serde_json::json!(["read", "read"])),
+            ("methods", serde_json::json!(["a".repeat(129)])),
+            (
+                "methods",
+                serde_json::json!((0..65).map(|i| format!("m{i}")).collect::<Vec<_>>()),
+            ),
+        ] {
+            let mut invalid = rule.clone();
+            invalid[field] = value;
+            let mut candidate = ui.clone();
+            candidate.overrides[0] = serde_json::from_value(invalid).unwrap();
+            assert!(check(&candidate).is_err(), "{field}");
+        }
+        let mut invalid = ui.clone();
+        invalid.integrations.pop();
+        assert!(check(&invalid).is_err());
+        let mut invalid = ui.clone();
+        invalid
+            .contributions
+            .retain(|entry| entry.kind != PluginUiContributionKind::Activity);
+        assert!(check(&invalid).is_err());
+        let mut invalid = ui.clone();
+        invalid.overrides.push(ui.overrides[0].clone());
+        assert!(check(&invalid).is_err());
+        ui.overrides = (0..33)
+            .map(|i| {
+                let mut item = ui.overrides[0].clone();
+                item.contribution_id = format!("entry{i}");
+                item
+            })
+            .collect();
+        assert!(check(&ui).is_err());
+        ui.overrides.pop();
+        check(&ui).unwrap();
+    }
+
+    #[test]
+    fn theme_provider_is_an_explicit_unique_ui_integration() {
+        let mut manifest: PluginManifest = serde_json::from_str(include_str!(
+            "../tests/fixtures/comment_collector_manifest.json"
+        ))
+        .unwrap();
+        let integrations = &mut manifest.ui.as_mut().unwrap().integrations;
+        integrations.push("theme.followHost".to_owned());
+        integrations.push("theme.provider".to_owned());
+        validate_manifest(&manifest).unwrap();
+        for invalid in ["theme.provider", "theme.write"] {
+            let ui = manifest.ui.as_mut().unwrap();
+            ui.integrations.truncate(2);
+            ui.integrations.push(invalid.to_owned());
+            assert!(
+                validate_manifest(&manifest)
+                    .unwrap_err()
+                    .contains("unknown or duplicate UI integration")
+            );
+        }
     }
 
     #[test]

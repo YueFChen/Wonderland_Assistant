@@ -1,0 +1,116 @@
+/* The desktop owns the selectors. Providers can supply only validated variable values. */
+:root[data-theme-provider] {
+  --radius-sm: var(--app-radius-control);
+  --radius-md: var(--app-radius-control);
+  --radius-lg: var(--app-radius-control);
+  --radius-xl: var(--app-radius-panel);
+  --radius-card: var(--app-radius-panel);
+  --radius-2xl: var(--app-radius-dialog);
+  --radius-3xl: var(--app-radius-dialog);
+  --blur-glass: var(--app-blur, 0px);
+  font-size: calc(var(--app-font-size, 14px) * 8 / 7);
+}
+
+:root[data-theme-provider] body {
+  font-family: var(--app-font-family, "Segoe UI"), "Microsoft YaHei", system-ui, sans-serif;
+  font-size: var(--app-font-size, 14px);
+}
+
+:root[data-theme-provider] :is(.app-button, .app-field, .app-select) {
+  font-size: var(--app-font-size, 14px);
+}
+
+:root[data-theme-provider] :is(.glass-card, .workspace-rail, .ws-sidebar, .app-dialog, .plugin-surface-tabs) {
+  backdrop-filter: blur(var(--app-blur, 0px));
+}
+
+:root[data-theme-provider] .glass-card {
+  border-radius: var(--app-radius-panel);
+  box-shadow: var(--app-panel-shadow, none);
+}
+
+.provider-wallpaper {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-effects='standard'] .provider-wallpaper[data-motion='drift'] {
+    animation: wallpaper-drift 26s ease-in-out infinite alternate;
+  }
+  :root[data-effects='standard'] .provider-wallpaper[data-motion='aurora']::after {
+    content: '';
+    position: absolute;
+    inset: -30%;
+    background: radial-gradient(ellipse at 30% 30%, var(--app-glow-1), transparent 48%),
+      radial-gradient(ellipse at 72% 65%, var(--app-glow-2), transparent 50%),
+      radial-gradient(ellipse at 40% 88%, var(--app-glow-3), transparent 40%);
+    animation: wallpaper-aurora 25s ease-in-out infinite alternate;
+  }
+  :root[data-motion-paused='true'] .provider-wallpaper[data-motion],
+  :root[data-motion-paused='true'] .provider-wallpaper[data-motion]::after { animation-play-state: paused; }
+}
+@keyframes wallpaper-drift {
+  from { transform: scale(1.08) translate(-3%, -2%); }
+  to { transform: scale(1.16) translate(4%, 3%); }
+}
+@keyframes wallpaper-aurora {
+  from { transform: rotate(-20deg) translate(-8%, 2%); }
+  to { transform: rotate(22deg) translate(7%, -6%); }
+}
+
+/* Confirmation and recovery stay readable even when a preview sets identical text and surface colors. */
+.theme-rescue {
+  color-scheme: light;
+  font: 14px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  color: #24304a;
+  background: #f8fafc;
+  border: 1px solid #c3cddd;
+  border-radius: 12px;
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+}
+.theme-rescue button {
+  -webkit-app-region: no-drag;
+  flex: none;
+  background: white;
+  color: #21314e;
+  border: 1px solid #8e9db5;
+  border-radius: 7px;
+  min-height: 34px;
+  padding: 5px 13px;
+  font: inherit;
+  cursor: pointer;
+}
+.theme-rescue button:hover { background: #e7edf5; }
+.theme-rescue button:focus-visible { outline: 3px solid #1954c5; outline-offset: 2px; }
+.theme-rescue button.theme-accept { color: white; background: #2553a7; border-color: #2553a7; }
+.theme-rescue button.theme-accept:hover { background: #143e87; }
+.theme-preview-strip {
+  position: fixed;
+  z-index: 10000;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-block: 6px;
+  white-space: nowrap;
+  box-shadow: 0 8px 32px #1524432e;
+}
+.theme-preview-strip strong { overflow: hidden; text-overflow: ellipsis; }
+.theme-confirm {
+  margin: auto;
+  width: min(430px, calc(100vw - 40px));
+  max-height: calc(100vh - 64px);
+  padding: 24px;
+  box-shadow: 0 16px 64px #10193338;
+}
+.theme-confirm::backdrop { background: #0e18394d; }
+.theme-confirm h2 { font-size: 18px; line-height: 1.4; font-weight: 650; }
+.theme-confirm p { margin-top: 12px; }
+.theme-confirm footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 24px; }
+.theme-confirm span { margin-right: auto; color: #58657c; }

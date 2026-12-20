@@ -115,19 +115,52 @@ pub async fn core_update_install(
     update_id: String,
 ) -> Result<(), KernelError> {
     ensure_main_window(&window)?;
-    let _plugin_upgrade_guard = plugins
-        .begin_upgrade()
-        .map_err(|error| KernelError::Transport(error.message))?;
+    if update_id.len() != 32
+        || !update_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !updates
+            .cache
+            .lock()
+            .map_err(|_| KernelError::Busy)?
+            .updates
+            .contains_key(&update_id)
+    {
+        return Err(KernelError::InvalidInput);
+    }
+    let manager = plugins.inner().clone();
+    let mut session = tokio::task::spawn_blocking(move || manager.prepare_upgrade())
+        .await
+        .map_err(|_| KernelError::UpgradeBlocked("无法确认插件已安全暂停，请重试。".into()))?
+        .map_err(KernelError::UpgradeBlocked)?;
+    let result = install_while_frozen(app, &updates, &plugins, &web, update_id).await;
+    // The Windows updater exits the process on handoff. Any return to this
+    // running Core (including a failed download) must resume its own listeners.
+    let failed = tokio::task::spawn_blocking(move || session.restore())
+        .await
+        .map_err(|_| KernelError::UpgradeBlocked("未能确认后台活动恢复，请重启 Core。".into()))?;
+    if !failed.is_empty() {
+        let reason = result.err().map_or_else(String::new, |e| format!("{e}。"));
+        return Err(KernelError::UpgradeBlocked(format!(
+            "{reason}以下插件未确认恢复，请检查或重启 Core：{}",
+            failed.join("、")
+        )));
+    }
+    result
+}
+
+async fn install_while_frozen(
+    app: AppHandle,
+    updates: &CoreUpdateState,
+    plugins: &crate::plugin_manager::PluginManager,
+    web: &crate::web_access::WebAccessService,
+    update_id: String,
+) -> Result<(), KernelError> {
     let mut blockers = plugins.upgrade_blockers();
     blockers.extend(web.upgrade_blockers().await);
     if !blockers.is_empty() {
-        return Err(KernelError::Transport(format!(
+        return Err(KernelError::UpgradeBlocked(format!(
             "请先结束运行中的任务、完成文件交互并领取下载，再安装更新：{}",
             blockers.join("；")
         )));
-    }
-    if update_id.len() != 32 || !update_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(KernelError::InvalidInput);
     }
     let (update, generation) = {
         let mut cache = updates

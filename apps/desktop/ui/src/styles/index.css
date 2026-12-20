@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@wonderland/ui/theme.css";
+@import "../theme/provider.css";
 
 .settings-layout { container-type: inline-size; }
 .settings-card-grid { display: grid; align-items: stretch; gap: 1.25rem; }

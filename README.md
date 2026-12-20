@@ -2,7 +2,13 @@
 
 Wonderland Assistant Core 是 Windows 桌面应用，为《原神 千星奇域》相关工作流和独立插件、应用工具提供统一入口。插件业务代码独立维护；Core 负责工作区、插件生命周期、统一宿主服务、在线目录和应用更新。
 
-当前 Core 版本为 0.2.2。Cloudflare 提供签名安装器与自动更新，GitHub Release 同步相同版本的原始成品。渠道与发布流程见 [Core 发布说明](RELEASING.md)，本版改动见 [更新说明](RELEASE_NOTES.md)；完整开发契约由独立文档仓库维护，组合工作区入口为 `docs/README.md`。
+当前 Core 开发版本为 0.2.3。Cloudflare 提供签名安装器与自动更新，GitHub Release 同步相同版本的原始成品。渠道与发布流程见 [Core 发布说明](RELEASING.md)，本版改动见 [更新说明](RELEASE_NOTES.md)；完整开发契约由独立文档仓库维护，组合工作区入口为 `docs/README.md`。
+
+## 0.2.3 开发接口
+
+- [桌面与插件界面接管接口](packages/plugin-ui-sdk/UI-PROVIDERS.md) 支持插件自行实现桌面，也可以替换指定插件的主页面或侧栏视图。请在「设置 → 界面管理」分别授权。
+- [全局主题提供接口](packages/plugin-ui-sdk/THEME-PROVIDER.md) 支持主活动预览、确认应用和撤销。独立仓库 `wla_theme_studio` 将主题编辑器、栖屿桌面和图元工坊只读任务页合并为一个示例包。
+- [升级前暂停与恢复](crates/plugin-sdk/CORE-UPGRADE.md) 允许能够确认空闲的常驻服务参与升级协商。未适配的后台任务保留升级保护。
 
 ## 功能
 

@@ -4,7 +4,20 @@ import { useTheme } from '../theme/ThemeProvider'
  * Full-window application background layer.
  */
 export function AppBackdrop() {
-  const { settings, backgroundUrl } = useTheme()
+  const { settings, backgroundUrl, provider } = useTheme()
+  if (provider) {
+    const bg = provider.preset.background
+    if (!bg) return <div aria-hidden className="app-backdrop pointer-events-none fixed inset-0 -z-10" />
+    const gradient = bg.endColor
+      ? `linear-gradient(${bg.angle ?? 135}deg, ${bg.color}, ${bg.endColor})`
+      : undefined
+    return <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden" style={{ opacity: (bg.opacity ?? 100) / 100 }}>
+      <div className="provider-wallpaper" data-motion={bg.motion ?? 'none'}
+        style={{ backgroundColor: bg.color, backgroundImage: gradient }}>
+        {bg.image && <img src={bg.image} alt="" className="h-full w-full object-cover" />}
+      </div>
+    </div>
+  }
   const custom = settings.mode === 'custom'
   const color = custom && settings.background?.kind === 'color' ? settings.background.hex : null
   const image = custom && settings.background?.kind === 'image' ? backgroundUrl : null

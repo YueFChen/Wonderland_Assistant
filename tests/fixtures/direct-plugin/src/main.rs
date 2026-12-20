@@ -32,6 +32,8 @@ fn main() {
     let startup_data = data.clone();
     let background = std::sync::Arc::new(std::sync::OnceLock::new());
     let startup_host = background.clone();
+    let listener = std::sync::Arc::new(std::sync::Mutex::new((None, None::<String>)));
+    let startup_listener = listener.clone();
     let result = serve_with_startup(
         plugin_id,
         "0.0.0",
@@ -61,10 +63,35 @@ fn main() {
                 host.set_background_restore(required)
                     .expect("fixture startup restore acknowledgement");
             }
+            if startup_data.join("listener").exists() {
+                host.set_background_restore(true).unwrap();
+                startup_listener.lock().unwrap().0 =
+                    Some(host.begin_pausable_activity("fixture listener").unwrap());
+            }
             let _ = startup_host.set(host);
         },
         move |host, method, params, _request_id| {
             match method.as_str() {
+                "core.lifecycle.prepare_upgrade" => {
+                    let mut listener = listener.lock().unwrap();
+                    if data.join("transfer").exists() {
+                        return Ok(json!({"paused":false,"reason":"transfer in progress"}));
+                    }
+                    listener.1 = Some(params["sessionId"].as_str().unwrap().to_owned());
+                    listener.0.take().unwrap().finish()?;
+                    if data.join("fail-after-pause").exists() {
+                        return Err(PluginError::new("INTERNAL", "fixture failure"));
+                    }
+                    return Ok(json!({"paused":true}));
+                }
+                "core.lifecycle.resume_upgrade" => {
+                    let mut listener = listener.lock().unwrap();
+                    if listener.1.as_deref() == params["sessionId"].as_str() {
+                        listener.0 = Some(host.begin_pausable_activity("fixture listener")?);
+                        listener.1 = None;
+                    }
+                    return Ok(json!({"resumed":true}));
+                }
                 "restore" => {
                     let required = params["required"].as_bool().unwrap();
                     if required {

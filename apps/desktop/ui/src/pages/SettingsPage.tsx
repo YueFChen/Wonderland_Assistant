@@ -28,6 +28,8 @@ import { CoreUpdateCard } from '../components/CoreUpdateCard'
 import { NetworkProxyCard } from '../components/NetworkProxyCard'
 import { WebAccessCard } from '../components/WebAccessCard'
 import { ToggleSwitch } from '../components/ToggleSwitch'
+import { InterfaceSettings } from '../shell/InterfaceSettings'
+import { isWebClient } from '../core/transport'
 
 /** Custom backgrounds adapt component colors while keeping the shared geometry and decoration. */
 const MODES: { value: ThemeMode; labelKey: MessageKey; icon: LucideIcon }[] = [
@@ -87,6 +89,10 @@ export function SettingsPage() {
             <CoreUpdateCard compact />
           </div>
         </SettingsGroup>
+
+        {!isWebClient && <SettingsGroup id="settings-interfaces" title="界面管理">
+          <InterfaceSettings />
+        </SettingsGroup>}
 
         <SettingsGroup id="settings-network" title={t('settings.section.network')}>
           <NetworkProxyCard />
@@ -370,7 +376,7 @@ function UserDataCard({ state, setState, loadFailure }: {
 
 /** 外观：主题档位 + 自定义背景。 */
 function AppearanceCard() {
-  const { settings, backgroundUrl, thumbnails, ensureThumbnail, setTheme, effectsEnabled, setEffectsEnabled } = useTheme()
+  const { settings, backgroundUrl, thumbnails, ensureThumbnail, setTheme, effectsEnabled, setEffectsEnabled, provider, restoreBuiltIn } = useTheme()
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState('')
 
@@ -399,6 +405,13 @@ function AppearanceCard() {
   return (
     <section className="glass-card rounded-card p-6">
       <SectionHead title={t('settings.appearance.title')} />
+      {provider && <div className="theme-rescue mt-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 break-words">
+          <strong>{provider.preset.name}</strong>
+          <p>由 {provider.name} 提供。选择内置主题将退出接管。</p>
+        </div>
+        <button type="button" onClick={restoreBuiltIn}>恢复内置主题</button>
+      </div>}
 
       <div
         role="radiogroup"
@@ -411,7 +424,7 @@ function AppearanceCard() {
             key={mode.value}
             icon={mode.icon}
             label={t(mode.labelKey)}
-            active={settings.mode === mode.value}
+            active={!provider && settings.mode === mode.value}
             disabled={busy}
             onSelect={() => void run(() => setTheme({ ...settings, mode: mode.value }))}
           >
@@ -423,7 +436,7 @@ function AppearanceCard() {
         ))}
       </div>
 
-      {settings.mode === 'custom' && (
+      {!provider && settings.mode === 'custom' && (
         <div className="mt-5">
           <BackgroundPicker />
         </div>

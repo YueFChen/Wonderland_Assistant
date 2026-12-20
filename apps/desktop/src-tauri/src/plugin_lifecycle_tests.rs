@@ -83,10 +83,17 @@ fn lifecycle_instance_counts_are_owned_and_replacement_admission_is_atomic() {
     let admission = Arc::new(Mutex::new(PluginAdmission {
         frozen: false,
         active: 1,
+        operations: BTreeMap::new(),
     }));
     store.connect_instance("a", 1);
     let id = store
-        .begin_activity("a", 1, "work".into(), PluginWorkGuard(admission.clone()))
+        .begin_activity(
+            "a",
+            1,
+            "work".into(),
+            false,
+            PluginWorkGuard(admission.clone(), None),
+        )
         .unwrap();
     assert!(store.pause("a", false).is_err());
     store.connect_instance("a", 2);
@@ -130,6 +137,95 @@ fn pause_before_hello(fixture: &Fixture, id: &str) {
 }
 fn health(manager: &PluginManager, id: &str, request: &str) -> Result<Value, PluginError> {
     manager.call(id, request, "health", json!({}))
+}
+
+#[test]
+fn lifecycle_upgrade_methods_are_private_even_if_misdeclared() {
+    for method in [upgrade::PREPARE, upgrade::RESUME] {
+        let contract = json!({"methods":{(method):{"params":{"type":"object"}}}});
+        for remote in [false, true] {
+            assert_eq!(
+                validate_method_call(&contract, method, &json!({}), remote)
+                    .unwrap_err()
+                    .code,
+                "METHOD_NOT_FOUND"
+            );
+        }
+    }
+    let error = wonderland_kernel::KernelError::UpgradeBlocked("后台活动".into());
+    assert_eq!(error.code(), "upgrade_blocked");
+    assert_eq!(error.to_string(), "后台活动");
+}
+
+#[test]
+#[ignore = "Requires the actual direct-plugin fixture"]
+fn lifecycle_upgrade_negotiates_only_idle_listeners_and_rolls_back() {
+    let mut fixture = Fixture::cold();
+    let activities = |f: &Fixture, id: &str| f.snapshot(id).lifecycle.unwrap().active_activities;
+    for id in ["a", "b"] {
+        fs::create_dir_all(data(&fixture, id)).unwrap();
+        fs::write(data(&fixture, id).join("listener"), b"on").unwrap();
+        health(&fixture.manager, id, "start-listening").unwrap();
+        assert_eq!(activities(&fixture, id), 1);
+    }
+    for (marker, reason) in [
+        ("transfer", "transfer in progress"),
+        ("fail-after-pause", "未能确认"),
+    ] {
+        let path = data(&fixture, "b").join(marker);
+        fs::write(&path, b"test").unwrap();
+        let error = fixture.manager.prepare_upgrade().err().unwrap();
+        assert!(
+            error.contains("Fixture b（b）") && error.contains(reason),
+            "{error}"
+        );
+        assert_eq!(activities(&fixture, "a"), 1);
+        assert_eq!(activities(&fixture, "b"), 1);
+        fs::remove_file(path).unwrap();
+    }
+    let session = fixture.manager.prepare_upgrade().unwrap();
+    assert_eq!(activities(&fixture, "a"), 0);
+    assert_eq!(activities(&fixture, "b"), 0);
+    assert_eq!(
+        health(&fixture.manager, "a", "during").unwrap_err().code,
+        "UPGRADE_IN_PROGRESS"
+    );
+    assert!(fixture.manager.prepare_upgrade().is_err());
+    drop(session);
+    assert_eq!(activities(&fixture, "a"), 1);
+    assert_eq!(activities(&fixture, "b"), 1);
+    fixture.restart();
+    fixture.manager.start_enabled();
+    fixture.wait_until(|| activities(&fixture, "a") == 1 && activities(&fixture, "b") == 1);
+}
+
+#[test]
+#[ignore = "Requires the actual direct-plugin fixture"]
+fn lifecycle_upgrade_drains_transient_work_and_reports_protected_tasks() {
+    let fixture = Fixture::cold();
+    let work = fixture
+        .manager
+        .inner
+        .begin_named_work(Some("正在刷新在线插件目录"))
+        .unwrap();
+    assert_eq!(fixture.manager.upgrade_blockers(), ["正在刷新在线插件目录"]);
+    let release = std::thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(work);
+    });
+    drop(fixture.manager.prepare_upgrade().unwrap());
+    release.join().unwrap();
+    assert!(fixture.manager.upgrade_blockers().is_empty());
+    fixture
+        .manager
+        .call("a", "task", "start_task", json!({"milliseconds":2000}))
+        .unwrap();
+    let message = fixture.manager.prepare_upgrade().err().unwrap();
+    assert!(
+        message.contains("Fixture a（a）") && message.contains("fixture detached task"),
+        "{message}"
+    );
+    fixture.wait_until(|| data(&fixture, "a").join("task-finished").exists());
 }
 
 fn incoming(fixture: &Fixture, name: &str) -> PathBuf {
@@ -201,6 +297,96 @@ fn lifecycle_install_keeps_cold_packages_cold_and_retained_controls_survive_rein
             .iter()
             .any(|item| item.id == "a")
     );
+}
+
+#[test]
+#[ignore = "Requires the actual direct-plugin fixture"]
+fn ui_override_extension_urls_pin_entry_and_lazy_scripts_across_same_version_updates() {
+    let mut fixture = Fixture::cold();
+    let install = |fixture: &Fixture, name: &str| {
+        let package = incoming(fixture, name);
+        let path = package.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["ui"]["integrations"] = json!(["ui.shell"]);
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::write(
+            package.join("ui/index.html"),
+            format!("<title>{name}</title><script src='./lazy.js'></script>"),
+        )
+        .unwrap();
+        fs::write(package.join("ui/lazy.js"), name).unwrap();
+        let path = package.join("checksums.json");
+        let mut sums: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let files = sums["files"].as_array_mut().unwrap();
+        if !files.iter().any(|file| file["path"] == "ui/lazy.js") {
+            files.push(json!({"path":"ui/lazy.js"}));
+        }
+        fs::write(path, serde_json::to_vec(&sums).unwrap()).unwrap();
+        update_checksums(&package);
+        fixture.manager.install(package, true, true, None).unwrap();
+    };
+    let open = |fixture: &Fixture, snapshot: &PluginRuntimeState, kind: &str| {
+        ui_override::ExtensionLaunch {
+            kind: kind.into(),
+            version: snapshot.manifest.version.clone(),
+            revision: snapshot.lifecycle.as_ref().unwrap().package_revision,
+            digest: snapshot.package_digest.clone(),
+        }
+        .prepare(&fixture.manager, "a", "launch", false)
+    };
+    install(&fixture, "original");
+    fixture.restart();
+    let before = fixture.snapshot("a");
+    assert!(open(&fixture, &before, "override").is_err());
+    let launch = open(&fixture, &before, "shell").unwrap();
+    let url = tauri::Url::parse(&launch.url).unwrap();
+    let script = url.join("./lazy.js").unwrap();
+    let response = plugin_asset_response_for_manager(Some(&fixture.manager), url.path(), "GET");
+    assert_eq!(response.status(), 200);
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains(url.join(".").unwrap().path()));
+    assert!(!csp.contains("/a/ui/"));
+    assert_eq!(
+        fixture.manager.read_plugin_asset(script.path(), "GET").2,
+        b"original"
+    );
+    {
+        // Files can already be swapped while the snapshot still identifies the old package.
+        let _pause = fixture.manager.inner.lifecycle.pause("a", false).unwrap();
+        assert_eq!(
+            fixture.manager.read_plugin_asset(script.path(), "GET").0,
+            404
+        );
+    }
+    install(&fixture, "replacement");
+    for restarted in [false, true] {
+        if restarted {
+            fixture.restart();
+        }
+        assert!(open(&fixture, &before, "shell").is_err());
+        for path in [url.path(), script.path()] {
+            assert_eq!(fixture.manager.read_plugin_asset(path, "GET").0, 404);
+        }
+        let current = open(&fixture, &fixture.snapshot("a"), "shell").unwrap();
+        let fresh = tauri::Url::parse(&current.url)
+            .unwrap()
+            .join("./lazy.js")
+            .unwrap();
+        assert_eq!(
+            fixture.manager.read_plugin_asset(fresh.path(), "GET").2,
+            b"replacement"
+        );
+        assert_eq!(
+            fixture.manager.read_plugin_asset("/a/ui/lazy.js", "GET").2,
+            b"replacement"
+        );
+        assert_eq!(
+            fixture.manager.plugin_ui_launch_info("a").unwrap().url,
+            native_ui_url("a", "ui/index.html")
+        );
+    }
 }
 
 #[test]

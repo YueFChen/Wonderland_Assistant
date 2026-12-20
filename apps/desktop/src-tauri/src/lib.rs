@@ -473,6 +473,7 @@ fn run_application(data_dir: Option<PathBuf>) {
         .collect::<Vec<_>>();
 
     let app = tauri::Builder::default()
+        .manage(plugin_manager::ui_override::SafeUi::from_startup())
         .register_uri_scheme_protocol("plugin-asset", |context, request| {
             plugin_manager::plugin_asset_response(
                 context.app_handle(),
@@ -633,6 +634,8 @@ fn run_application(data_dir: Option<PathBuf>) {
             plugin_manager::plugins_remove,
             plugin_manager::plugins_set_enabled,
             plugin_manager::plugins_ui_url,
+            plugin_manager::ui_override::plugins_ui_override_call,
+            plugin_manager::ui_override::ui_safe_mode,
             plugin_manager::plugin_call,
             plugin_manager::plugin_cancel,
             theme::theme_get,

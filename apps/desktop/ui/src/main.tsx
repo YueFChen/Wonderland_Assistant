@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { RouterProvider } from 'react-router-dom'
 
 import { router } from './router'
+import { safeUi } from './shell/safety'
 import { ThemeProvider } from './theme/ThemeProvider'
 import { NotificationProvider } from './components/Notifications'
 import { CoreUpdateProvider } from './components/CoreUpdateProvider'
@@ -15,9 +16,9 @@ if (!container) {
   throw new Error('挂载节点 #root 不存在') // i18n-allow: invariant assertion
 }
 
-createRoot(container).render(
+void safeUi.then(safe => createRoot(container).render(
   <StrictMode>
-    <ThemeProvider>
+    <ThemeProvider safeMode={safe}>
       <NotificationProvider>
         <CoreUpdateProvider>
           <CloseBehaviorProvider>
@@ -29,4 +30,4 @@ createRoot(container).render(
       </NotificationProvider>
     </ThemeProvider>
   </StrictMode>,
-)
+))

@@ -23,6 +23,7 @@ struct RestoreFile {
 struct Activity {
     _work: PluginWorkGuard,
     label: String,
+    pausable: bool,
 }
 
 #[derive(Default)]
@@ -38,6 +39,7 @@ struct LifecycleState {
     instances: BTreeMap<String, u64>,
     paused: BTreeSet<String>,
     calls: BTreeMap<String, usize>,
+    ui_pins: BTreeMap<String, usize>,
     package_revisions: BTreeMap<String, u32>,
 }
 
@@ -273,6 +275,7 @@ impl LifecycleStore {
         id: &str,
         instance: u64,
         label: String,
+        pausable: bool,
         work: PluginWorkGuard,
     ) -> Result<String, PluginError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,7 +294,14 @@ impl LifecycleStore {
             .activities
             .entry((id.into(), instance))
             .or_default()
-            .insert(activity_id.clone(), Activity { _work: work, label });
+            .insert(
+                activity_id.clone(),
+                Activity {
+                    _work: work,
+                    label,
+                    pausable,
+                },
+            );
         Ok(activity_id)
     }
 
@@ -388,6 +398,28 @@ impl LifecycleStore {
         self.persist(&mut state, next)
     }
 
+    // Every outstanding activity must belong to a live instance with durable
+    // restore intent. Never infer safety from a plugin ID, name or activity label.
+    pub(super) fn pausable_instances(&self) -> Option<(usize, BTreeMap<String, u64>)> {
+        let state = self.state.lock().ok()?;
+        let mut instances = BTreeMap::new();
+        let mut count = 0;
+        for ((id, instance), activities) in &state.activities {
+            if activities.is_empty() {
+                continue;
+            }
+            if state.instances.get(id) != Some(instance)
+                || state.records.get(id)?.background_restore != BackgroundRestoreState::Required
+                || activities.values().any(|activity| !activity.pausable)
+            {
+                return None;
+            }
+            instances.insert(id.clone(), *instance);
+            count += activities.len();
+        }
+        Some((count, instances))
+    }
+
     pub(super) fn blockers(&self, id: &str) -> Vec<String> {
         self.state
             .lock()
@@ -419,6 +451,53 @@ impl LifecycleStore {
         })
     }
 
+    pub(super) fn ensure_ui_idle(&self, id: &str) -> Result<(), PluginError> {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ui_pins
+            .contains_key(id)
+        {
+            return Err(plugin_error(
+                "PLUGIN_BUSY",
+                "请等待界面接管调用结束后重试。",
+            ));
+        }
+        Ok(())
+    }
+
+    // Pin the package(s) through launch, asset reads or delegated calls.
+    // The same lock guards replacement admission and revision changes.
+    pub(super) fn pin_ui<const N: usize>(
+        self: &Arc<Self>,
+        packages: [(&str, u32); N],
+    ) -> Result<UiGuard<N>, PluginError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| plugin_error("INTERNAL", "Lifecycle state is unavailable."))?;
+        for (id, revision) in packages {
+            if state.paused.contains(id)
+                || state.installing.contains(id)
+                || state.package_revisions.get(id).copied().unwrap_or_default() != revision
+            {
+                return Err(plugin_error(
+                    "PLUGIN_BUSY",
+                    "插件包已变更，请重新确认界面接管授权。",
+                ));
+            }
+        }
+        let ids = packages.map(|(id, _)| id.to_owned());
+        for id in &ids {
+            *state.ui_pins.entry(id.clone()).or_default() += 1;
+        }
+        Ok(UiGuard {
+            store: self.clone(),
+            ids,
+        })
+    }
+
     pub(super) fn pause(
         self: &Arc<Self>,
         id: &str,
@@ -428,6 +507,12 @@ impl LifecycleStore {
             .state
             .lock()
             .map_err(|_| plugin_error("INTERNAL", "Lifecycle state is unavailable."))?;
+        if state.ui_pins.contains_key(id) {
+            return Err(plugin_error(
+                "PLUGIN_BUSY",
+                "请等待界面接管调用结束后重试。",
+            ));
+        }
         if !force
             && (state.calls.get(id).copied().unwrap_or(0) > 0
                 || state
@@ -450,6 +535,25 @@ impl LifecycleStore {
             store: self.clone(),
             id: id.into(),
         })
+    }
+}
+
+pub(super) struct UiGuard<const N: usize> {
+    store: Arc<LifecycleStore>,
+    ids: [String; N],
+}
+
+impl<const N: usize> Drop for UiGuard<N> {
+    fn drop(&mut self) {
+        let mut state = self.store.state.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &self.ids {
+            if let Some(count) = state.ui_pins.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    state.ui_pins.remove(id);
+                }
+            }
+        }
     }
 }
 
@@ -535,7 +639,7 @@ impl PluginManager {
                 self.emit_plugin_states_changed();
                 Ok(json!({"required":report.required}))
             }
-            "core.lifecycle.activity.begin" => {
+            "core.lifecycle.activity.begin" | "core.lifecycle.activity.begin_pausable" => {
                 let input: ActivityBeginParams = serde_json::from_value(params.clone())
                     .map_err(|e| plugin_error("INVALID_INPUT", &e.to_string()))?;
                 let label = input.label.unwrap_or_else(|| "Background work".into());
@@ -545,10 +649,13 @@ impl PluginManager {
                         "Activity label exceeds 256 bytes.",
                     ));
                 }
-                let activity_id = self
-                    .inner
-                    .lifecycle
-                    .begin_activity(id, instance, label, work)?;
+                let activity_id = self.inner.lifecycle.begin_activity(
+                    id,
+                    instance,
+                    label,
+                    method.ends_with(".begin_pausable"),
+                    work,
+                )?;
                 self.emit_plugin_states_changed();
                 Ok(json!({"activityId":activity_id}))
             }

@@ -14,12 +14,12 @@ afterEach(() => {
   }
 })
 
-function surface() {
+function surface(kind = 'activity') {
   const variables = new Map<string, string>()
   const sent: Record<string, unknown>[] = []
   const opened: unknown[][] = []
   const parent = { postMessage: (message: Record<string, unknown>) => sent.push(message) }
-  const frame = Object.assign(new EventTarget(), { location: { search: '?wonderlandContribution=main' }, parent,
+  const frame = Object.assign(new EventTarget(), { location: { search: '?wonderlandContribution=main&wonderlandSurface=' + kind }, parent,
     open: (...args: unknown[]) => { opened.push(args); return null },
   })
   Object.defineProperty(globalThis, 'window', { configurable: true, value: frame })
@@ -35,6 +35,87 @@ function surface() {
   message({ type: 'host_init' })
   return { client, sent, opened, message, variables, reload: () => { nonce = 'session-two'; message({ type: 'host_init' }) } }
 }
+
+test('shell methods use typed parameters and accept only authenticated shell snapshots', async () => {
+  const frame = surface('shell')
+  const { shell, override } = frame.client
+  assert.equal(frame.client.surface, 'shell')
+  await assert.rejects(override.get(), { code: 'PERMISSION_DENIED' })
+  const state = { route: '/', theme: 'dark', version: '0.2.3', plugins: [], notifications: [], updateCount: 0, updateAvailable: false }
+  const update = { type: 'host_context', context: { shell: state } }
+  frame.message(update)
+  const received: string[] = []
+  const stop = await shell.onChange(next => received.push(next.route))
+  frame.message(update, 'https://other.example')
+  frame.message({ ...update, nonce: 'not-valid' })
+  frame.message({ type: 'host_context', context: { shell: { ...state, route: '/workspace' } } })
+  stop()
+  frame.message(update)
+  assert.deepEqual(received, ['/', '/workspace'])
+  const rect = { x: 5, y: 10, width: 800, height: 500 }
+  for (const [name, invoke, params] of [
+    ['get', () => shell.get(), {}],
+    ['navigate', () => shell.navigate('/workspace'), { path: '/workspace' }],
+    ['viewport', () => shell.setViewport(rect), { rect }],
+    ['viewport', () => shell.setViewport(null), { rect: null }],
+    ['window', () => shell.window('maximize'), { action: 'maximize' }],
+    ['builtin', () => shell.openBuiltin('interfaces'), { page: 'interfaces' }],
+    ['enable', () => shell.setEnabled('sample', false), { pluginId: 'sample', enabled: false }],
+    ['theme', () => shell.setTheme('dark'), { mode: 'dark' }],
+    ['check', () => shell.checkUpdates(), {}],
+    ['reset', () => shell.reset(), {}],
+  ] as const) {
+    const promise = invoke()
+    await Promise.resolve()
+    const call = frame.sent.at(-1)!
+    assert.equal(call.method, 'core.ui.shell.' + name)
+    assert.deepEqual(call.params, params)
+    frame.message({ type: 'result', requestId: call.requestId, result: name === 'get' ? state : undefined })
+    assert.deepEqual(await promise, name === 'get' ? state : undefined)
+  }
+})
+
+test('override calls forward deadlines and cancellation and report only generic runtime faults', async () => {
+  const frame = surface('override')
+  assert.equal(frame.client.surface, 'override')
+  await assert.rejects(frame.client.shell.get(), { code: 'PERMISSION_DENIED' })
+  const api = frame.client.override
+  const pending = api.get()
+  await Promise.resolve()
+  const request = frame.sent.at(-1)!
+  assert.equal(request.method, 'core.ui.override.get')
+  frame.message({ type: 'result', requestId: request.requestId, result: { methods: ['editor.list'] } })
+  assert.deepEqual((await pending).methods, ['editor.list'])
+  const controller = new AbortController()
+  const call = api.call('editor.list', { limit: 10 }, { timeoutMs: 12000, signal: controller.signal })
+  await Promise.resolve()
+  const sent = frame.sent.at(-1)!
+  assert.equal(sent.method, 'core.ui.override.call')
+  assert.deepEqual(sent.params, { method: 'editor.list', params: { limit: 10 } })
+  assert.equal(sent.timeoutMs, 12000)
+  controller.abort()
+  await assert.rejects(call, { code: 'CANCELLED' })
+  assert.equal(frame.sent.at(-1)?.type, 'cancel')
+  frame.message({ type: 'ping' })
+  assert.equal(frame.sent.at(-1)?.type, 'heartbeat')
+  window.dispatchEvent(new Event('unhandledrejection'))
+  window.dispatchEvent(new Event('error'))
+  assert.equal(frame.sent.filter(value => value.type === 'surface_error').length, 1)
+  frame.client.dispose()
+  const total = frame.sent.length
+  frame.message({ type: 'ping' })
+  assert.equal(frame.sent.length, total)
+})
+
+test('standard activities do not participate in extension liveness or state', async () => {
+  const frame = surface()
+  assert.equal(frame.client.surface, 'standard')
+  await assert.rejects(frame.client.shell.get(), { code: 'PERMISSION_DENIED' })
+  await assert.rejects(frame.client.override.get(), { code: 'PERMISSION_DENIED' })
+  frame.message({ type: 'ping' })
+  window.dispatchEvent(new Event('error'))
+  assert.deepEqual(frame.sent.map(m => m.type), ['ready'])
+})
 
 test('opt-in theme sync carries component colors and clears the custom palette on preset or unsubscribe', async () => {
   const frame = surface(), themes: unknown[] = []
@@ -59,6 +140,32 @@ test('late theme listeners receive the latest sample, but an unrelated origin ca
   assert.equal(frame.variables.get('--app-ink'), '#111111')
   frame.message({ type: 'host_context', context: { theme: { resolved: 'dark', variables: { '--app-ink': '#ffffff' } } } }, 'https://other.example')
   assert.equal(frame.variables.get('--app-ink'), '#111111')
+})
+
+test('theme provider calls use the current frame, allow confirmation and settle on replies or reload', async () => {
+  const frame = surface()
+  const api = frame.client.themeProvider
+  const preset = { schemaVersion: 1, name: 'Slate', mode: 'dark', variables: {} } as const
+  for (const action of ['get', 'preview', 'cancel', 'apply', 'reset'] as const) {
+    const hasPreset = action === 'apply' || action === 'preview'
+    const result = hasPreset ? api[action](preset) : api[action]()
+    await Promise.resolve()
+    const call = frame.sent.at(-1)!
+    assert.equal(call.type, 'call')
+    assert.equal(call.method, 'core.ui.theme.' + action)
+    assert.deepEqual(call.params, hasPreset ? { preset } : {})
+    if (action === 'apply') assert.ok(Number(call.timeoutMs) >= 90_000)
+    const status = { active: action === 'apply', previewing: action === 'preview', preset: hasPreset ? preset : null }
+    frame.message({ type: 'result', requestId: call.requestId, result: status })
+    assert.deepEqual(await result, status)
+  }
+  const denied = api.preview(preset)
+  await Promise.resolve()
+  frame.message({ type: 'error', requestId: frame.sent.at(-1)!.requestId, error: { code: 'PERMISSION_DENIED' } })
+  await assert.rejects(denied, { code: 'PERMISSION_DENIED' })
+  const pending = api.apply(preset)
+  frame.reload()
+  await assert.rejects(pending, { code: 'SURFACE_RELOADED' })
 })
 
 test('preferences reuse call/result and old Core reports an unsupported host method', async () => {

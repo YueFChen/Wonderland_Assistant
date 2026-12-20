@@ -1095,6 +1095,10 @@ impl PluginProcess {
         self.host.cleanup();
     }
 
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.host.services.instance_id
+    }
+
     pub(crate) fn active_request_count(&self) -> usize {
         self.pending.lock().map_or(0, |pending| pending.calls.len())
             + 16usize.saturating_sub(self.host_workers.available_permits())

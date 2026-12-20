@@ -56,6 +56,10 @@ mod lifecycle_tests;
 pub(crate) mod local_install;
 #[path = "plugin_retained_data.rs"]
 pub(crate) mod retained_data;
+#[path = "plugin_ui_override.rs"]
+pub(crate) mod ui_override;
+#[path = "plugin_upgrade.rs"]
+mod upgrade;
 
 const MANAGER_CONFIG_FILE: &str = "plugin-manager.json";
 const LEGACY_CONFIG_FILE: &str = "plugins.json";
@@ -100,13 +104,22 @@ impl Drop for PluginChangeNotification {
 struct PluginAdmission {
     frozen: bool,
     active: usize,
+    operations: BTreeMap<&'static str, usize>,
 }
 
-pub(crate) struct PluginWorkGuard(Arc<Mutex<PluginAdmission>>);
+pub(crate) struct PluginWorkGuard(Arc<Mutex<PluginAdmission>>, Option<&'static str>);
 impl Drop for PluginWorkGuard {
     fn drop(&mut self) {
         if let Ok(mut admission) = self.0.lock() {
             admission.active = admission.active.saturating_sub(1);
+            if let Some(label) = self.1
+                && let Some(count) = admission.operations.get_mut(label)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    admission.operations.remove(label);
+                }
+            }
         }
     }
 }
@@ -122,6 +135,7 @@ impl Drop for PluginUpgradeGuard {
 
 struct PluginManagerInner {
     management: Mutex<()>,
+    upgrade_session: Arc<tokio::sync::Mutex<()>>,
     catalog_installs: Mutex<BTreeMap<String, CatalogInstallControl>>,
     admission: Arc<Mutex<PluginAdmission>>,
     distribution: PluginDistributionService,
@@ -255,6 +269,7 @@ impl PluginManager {
         let manager = Self {
             inner: Arc::new(PluginManagerInner {
                 management: Mutex::new(()),
+                upgrade_session: Arc::new(tokio::sync::Mutex::new(())),
                 catalog_installs: Mutex::new(BTreeMap::new()),
                 admission: Arc::new(Mutex::new(PluginAdmission::default())),
                 distribution: PluginDistributionService::load(&app_data_dir),
@@ -1949,6 +1964,9 @@ impl PluginManager {
             )
         })?;
         let _work = self.inner.begin_work()?;
+        if !enabled {
+            self.inner.lifecycle.ensure_ui_idle(plugin_id)?;
+        }
         let _notification = PluginChangeNotification(self.inner.environment.clone());
         let process = {
             let mut state = self
@@ -2576,7 +2594,11 @@ impl PluginManager {
         &self,
         installed_only: bool,
     ) -> Result<PluginCatalogSnapshot, PluginError> {
-        let _work = self.admit_work()?;
+        let _work = self.inner.begin_named_work(Some(if installed_only {
+            "正在检查已安装插件的更新"
+        } else {
+            "正在刷新在线插件目录"
+        }))?;
         let before = self.inner.distribution.visibility_key();
         let snapshots = self.snapshots();
         let result = if installed_only {
@@ -2799,13 +2821,13 @@ impl PluginManager {
         if admission.frozen {
             return Err(plugin_error(
                 "UPGRADE_IN_PROGRESS",
-                "Core upgrade is already in progress.",
+                "Core 正在准备升级，请勿重复安装。",
             ));
         }
         if admission.active > 0 {
             return Err(plugin_error(
                 "UPGRADE_BUSY",
-                "Finish active plugin calls, startup and background work before upgrading Core.",
+                "仍有插件调用、启动或后台活动正在进行。",
             ));
         }
         let state = self
@@ -2824,7 +2846,7 @@ impl PluginManager {
         }) {
             return Err(plugin_error(
                 "UPGRADE_BUSY",
-                "Finish active plugin work before upgrading Core.",
+                "仍有插件正在启动、停止或处理请求。",
             ));
         }
         admission.frozen = true;
@@ -2833,7 +2855,7 @@ impl PluginManager {
 
     pub(crate) fn upgrade_blockers(&self) -> Vec<String> {
         let Ok(state) = self.inner.state.lock() else {
-            return vec!["Plugin state is unavailable.".into()];
+            return vec!["无法读取插件运行状态".into()];
         };
         let plugins: Vec<_> = state
             .plugins
@@ -2845,6 +2867,7 @@ impl PluginManager {
                     .map_or(0, |process| process.active_request_count());
                 (
                     record.snapshot.manifest.id.clone(),
+                    record.snapshot.manifest.name.clone(),
                     record.snapshot.runtime,
                     active,
                 )
@@ -2852,14 +2875,39 @@ impl PluginManager {
             .collect();
         drop(state);
         let activating = self.inner.activation.pending_ids();
-        plugins.into_iter().filter_map(|(id, runtime, active)| {
-            let activities = self.inner.lifecycle.blockers(&id);
-            if matches!(runtime, RuntimeState::Starting | RuntimeState::Stopping)
-                || active > 0 || !activities.is_empty() || activating.contains(&id) {
-                Some(format!("{id} ({runtime:?}, {active} active requests, {} background activities{}{})",
-                    activities.len(), if activities.is_empty() { "" } else { ": " }, activities.join(", ")))
-            } else { None }
-        }).collect()
+        let mut blockers: Vec<String> = plugins
+            .into_iter()
+            .filter_map(|(id, name, runtime, active)| {
+                let activities = self.inner.lifecycle.blockers(&id);
+                let mut reasons = Vec::new();
+                if runtime == RuntimeState::Stopping {
+                    reasons.push("正在停止".to_owned());
+                } else if runtime == RuntimeState::Starting || activating.contains(&id) {
+                    reasons.push("正在启动".to_owned());
+                }
+                if active > 0 {
+                    reasons.push(format!("{active} 项请求或通信尚未完成"));
+                }
+                if !activities.is_empty() {
+                    reasons.push(format!("后台活动：{}", activities.join("、")));
+                }
+                (!reasons.is_empty()).then(|| format!("{name}（{id}）：{}", reasons.join("，")))
+            })
+            .collect();
+        if let Ok(admission) = self.inner.admission.lock() {
+            blockers.extend(admission.operations.keys().map(|label| (*label).to_owned()));
+        }
+        if let Ok(jobs) = self.inner.catalog_installs.lock() {
+            blockers.extend(jobs.values().map(|job| {
+                let action = if job.committing {
+                    "安装"
+                } else {
+                    "下载或校验"
+                };
+                format!("正在{action}插件 {}", job.plugin_id)
+            }));
+        }
+        blockers
     }
 
     pub(crate) fn cancel(&self, plugin_id: &str, request_id: &str) -> Result<(), PluginError> {
@@ -2921,13 +2969,8 @@ impl PluginManager {
                 "Plugin UI does not support any bridge version provided by this Core.",
             ));
         }
-        let origin = if cfg!(windows) {
-            "http://plugin-asset.localhost"
-        } else {
-            "plugin-asset://localhost"
-        };
         Ok(PluginUiLaunchInfo {
-            url: format!("{origin}/{plugin_id}/{}", ui.entry),
+            url: native_ui_url(plugin_id, &ui.entry),
             bridge_versions,
         })
     }
@@ -2952,13 +2995,15 @@ impl PluginManager {
                 b"invalid plugin asset path".to_vec(),
             );
         }
-        let Some((plugin_id, relative)) = path.trim_start_matches('/').split_once('/') else {
+        let Some((prefix, relative)) = path.trim_start_matches('/').split_once('/') else {
             return (
                 404,
                 "text/plain; charset=utf-8".to_owned(),
                 b"plugin asset not found".to_vec(),
             );
         };
+        let scoped = ui_override::parse_asset_prefix(prefix);
+        let plugin_id = scoped.map_or(prefix, |(id, _)| id);
         if !valid_plugin_id(plugin_id)
             || !relative.starts_with("ui/")
             || relative
@@ -2971,6 +3016,22 @@ impl PluginManager {
                 b"invalid plugin asset path".to_vec(),
             );
         }
+        // An install swaps directories before refreshing the snapshot. Pin first
+        // and keep the pin until after fs::read, including for lazy JS imports.
+        let stale = || {
+            (
+                404,
+                "text/plain; charset=utf-8".to_owned(),
+                b"stale plugin asset".to_vec(),
+            )
+        };
+        let _pin = match scoped {
+            Some(package) => match self.inner.lifecycle.pin_ui([package]) {
+                Ok(pin) => Some(pin),
+                Err(_) => return stale(),
+            },
+            None => None,
+        };
         let state = match self.inner.state.lock() {
             Ok(state) => state,
             Err(_) => {
@@ -2988,6 +3049,13 @@ impl PluginManager {
                 b"plugin asset not found".to_vec(),
             );
         };
+        if let Some((_, revision)) = scoped
+            && (!record.snapshot.enabled
+                || record.snapshot.installation != InstallationState::Installed
+                || prefix != ui_override::asset_prefix(&record.snapshot, revision))
+        {
+            return stale();
+        }
         let is_icon_asset = relative.starts_with("ui/icons/");
         let package_available = matches!(
             record.snapshot.installation,
@@ -3068,6 +3136,13 @@ impl PluginManager {
 
 impl PluginManagerInner {
     fn begin_work(&self) -> Result<PluginWorkGuard, PluginError> {
+        self.begin_named_work(None)
+    }
+
+    fn begin_named_work(
+        &self,
+        label: Option<&'static str>,
+    ) -> Result<PluginWorkGuard, PluginError> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(plugin_error(
                 "SERVICE_UNAVAILABLE",
@@ -3091,7 +3166,10 @@ impl PluginManagerInner {
             ));
         }
         admission.active += 1;
-        Ok(PluginWorkGuard(self.admission.clone()))
+        if let Some(label) = label {
+            *admission.operations.entry(label).or_default() += 1;
+        }
+        Ok(PluginWorkGuard(self.admission.clone(), label))
     }
 
     fn start_one(self: &Arc<Self>, plugin_id: &str) -> Result<(), PluginError> {
@@ -3335,6 +3413,12 @@ fn validate_method_call(
     params: &Value,
     remote: bool,
 ) -> Result<Value, PluginError> {
+    if matches!(method, upgrade::PREPARE | upgrade::RESUME) {
+        return Err(plugin_error(
+            "METHOD_NOT_FOUND",
+            "Reserved Core lifecycle method.",
+        ));
+    }
     let method_contract = contract
         .get("methods")
         .and_then(Value::as_object)
@@ -3519,16 +3603,47 @@ pub async fn plugins_remove(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn plugins_ui_url(
     window: WebviewWindow,
     manager: State<'_, PluginManager>,
     plugin_id: String,
     request_id: String,
     retry: Option<bool>,
+    safe_ui: State<'_, ui_override::SafeUi>,
+    extension_kind: Option<String>,
+    expected_version: Option<String>,
+    expected_revision: Option<u32>,
+    expected_digest: Option<String>,
 ) -> Result<PluginUiLaunchInfo, PluginError> {
     ensure_main(&window)?;
+    let extension = match (
+        extension_kind,
+        expected_version,
+        expected_revision,
+        expected_digest,
+    ) {
+        (None, None, None, None) => None,
+        (Some(kind), Some(version), Some(revision), digest) if !safe_ui.inner().0 => {
+            Some(ui_override::ExtensionLaunch {
+                kind,
+                version,
+                revision,
+                digest,
+            })
+        }
+        _ => {
+            return Err(plugin_error(
+                "UNAUTHORIZED",
+                "安全界面模式或不完整的插件身份不允许接管。",
+            ));
+        }
+    };
     let manager = manager.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(extension) = extension {
+            return extension.prepare(&manager, &plugin_id, &request_id, retry.unwrap_or(false));
+        }
         manager.prepare_ui(
             &plugin_id,
             &request_id,
@@ -3765,6 +3880,7 @@ fn scanned_plugin_record(
     };
     let mut snapshot = PluginRuntimeState {
         manifest: plugin.manifest.clone(),
+        package_digest: plugin.package_digest.clone(),
         lifecycle: None,
         signature: wonderland_plugin_protocol::PluginSignatureState {
             state: if plugin.signature_public_key.is_some() {
@@ -3862,6 +3978,7 @@ fn invalid_snapshot(id: &str, message: &str) -> PluginRuntimeState {
         )
     };
     PluginRuntimeState {
+        package_digest: None,
         manifest: PluginManifest {
             manifest_version: 2,
             id: id.clone(),
@@ -3892,6 +4009,7 @@ fn invalid_snapshot(id: &str, message: &str) -> PluginRuntimeState {
                     max_version_exclusive: "2.0.0".to_owned(),
                 },
                 integrations: Vec::new(),
+                overrides: Vec::new(),
                 contributions: vec![PluginUiContribution {
                     id: "activity".to_owned(),
                     kind: PluginUiContributionKind::Activity,
@@ -4107,6 +4225,15 @@ fn content_type(path: &Path) -> String {
         _ => "application/octet-stream",
     }
     .to_owned()
+}
+
+fn native_ui_url(prefix: &str, entry: &str) -> String {
+    let origin = if cfg!(windows) {
+        "http://plugin-asset.localhost"
+    } else {
+        "plugin-asset://localhost"
+    };
+    format!("{origin}/{prefix}/{entry}")
 }
 
 pub fn plugin_asset_response(

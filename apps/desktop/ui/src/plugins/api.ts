@@ -118,7 +118,9 @@ export const pluginApi = {
     invoke<PluginRuntimeState[]>('plugins_remove', { pluginId, removePluginData }),
   setEnabled: (pluginId: string, enabled: boolean) =>
     invoke<PluginRuntimeState[]>('plugins_set_enabled', { pluginId, enabled }),
-  uiUrl: (pluginId: string, requestId = createRequestId(), retry = false) => invoke<PluginUiLaunchInfo>('plugins_ui_url', { pluginId, requestId, retry }),
+  uiUrl: (pluginId: string, requestId = createRequestId(), retry = false, extension?: {
+    extensionKind: 'shell' | 'override'; expectedVersion: string; expectedRevision: number; expectedDigest: string | null
+  }) => invoke<PluginUiLaunchInfo>('plugins_ui_url', { pluginId, requestId, retry, ...extension }),
   callWithId: <T>(pluginId: string, method: string, params: unknown = {}, requestId: string = createRequestId(), timeoutMs?: number) => {
     return {
       requestId,

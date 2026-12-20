@@ -1,0 +1,35 @@
+.custom-desktop, .custom-viewport { position: absolute; inset: 0; overflow: hidden; isolation: isolate; }
+.custom-desktop { z-index: 1; }
+.custom-viewport { inset: auto; z-index: 2; }
+.custom-desktop .plugin-surface-frame, .custom-viewport .plugin-surface-frame {
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.custom-desktop iframe, .custom-viewport iframe { min-height: 0; }
+.interface-rescue {
+  position: fixed;
+  bottom: 9px;
+  right: 10px;
+  z-index: 9000;
+  display: flex;
+  gap: 5px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: 0 2px 12px #10193320;
+}
+.interface-rescue button:last-child { display: grid; place-items: center; width: 34px; padding: 0; }
+.interface-dialog { width: min(544px, calc(100vw - 36px)); overflow-y: auto; }
+.interface-dialog header, .interface-option { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.interface-dialog section { margin-top: 20px; }
+.interface-dialog h3 { margin-bottom: 7px; font-weight: 650; font-size: 13px; color: #465672; }
+.interface-option, .interface-empty { border: 1px solid #d8dfea; border-radius: 9px; padding: 12px; background: white; margin-bottom: 8px; }
+.interface-option small, .interface-empty { font-size: 13px; display: block; color: #52617b; }
+.interface-option .interface-issue { color: #964716; }
+.interface-dialog button:disabled { opacity: .52; cursor: not-allowed; }
+.interface-methods { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.interface-methods code { border: 1px solid #d8dfea; border-radius: 5px; background: white; padding: 2px 7px; }
+.interface-dialog footer { justify-content: flex-end; }
+.interface-dialog footer span { font-size: 12px; }
