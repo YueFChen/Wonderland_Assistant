@@ -15,6 +15,7 @@
 ## 其他修复
 
 - 访问码过期后及时隐藏受限插件的更新信息。
+- 更新压缩包、网址、Cookie 和 JSON 处理依赖。
 - 修复切换代理后首页漏掉 Core 更新通知的问题，保留本次运行中已主动关闭的通知状态。
 - 改进更新说明摘要中版本比较符、行内代码和链接的显示。
 - Windows 暂时占用插件配置文件时，保存会短暂重试。持续失败时保留原配置并报告错误。
@@ -23,4 +24,4 @@
 
 适用于 Windows x64。升级前请保存正在编辑的内容并结束插件任务。手动安装可选 NSIS（`-setup.exe`）或 MSI，建议沿用当前安装类型。
 
-[本版应用源码](https://github.com/YueFChen/Wonderland_Assistant/commit/a774b85d3b399ea45bca0ea7355eaff47aa5f1d4) · [完整构建提交](https://github.com/YueFChen/Wonderland_Assistant/tree/v0.2.2)
+[本版应用源码](https://github.com/YueFChen/Wonderland_Assistant/commit/9deb40111a1306fae587cc210d342e196aa81a11) · [完整构建提交](https://github.com/YueFChen/Wonderland_Assistant/tree/v0.2.2)
